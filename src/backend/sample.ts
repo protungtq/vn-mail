@@ -317,6 +317,7 @@ export const sampleBackend: Backend = {
     changed(0);
   },
   searchServer: async () => 0,
+  translateText: async (text) => ({ text, provider: "sample" }),
   getMessage: async (id) => {
     const m = find(id);
     if (!m) throw new Error("This message no longer exists.");

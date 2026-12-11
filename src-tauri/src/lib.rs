@@ -16,6 +16,7 @@ pub mod smtp;
 pub mod stats;
 pub mod store;
 pub mod sync;
+pub mod translate;
 pub mod updates;
 
 use std::collections::HashMap;
@@ -31,6 +32,7 @@ use error::{Error, Result};
 use imap::Session;
 use model::*;
 use tauri_plugin_notification::NotificationExt;
+use translate::translate_text;
 
 const KEYRING_SERVICE: &str = "VN Mail";
 
@@ -2478,6 +2480,7 @@ pub fn run() {
             list_pinned,
             search_messages,
             get_message,
+            translate_text,
             set_flags,
             add_account,
             update_account,

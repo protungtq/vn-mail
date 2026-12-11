@@ -14,6 +14,7 @@ import {
   IconFileText,
   IconFlag,
   IconFolderShare,
+  IconLanguage,
   IconMail,
   IconMailOpened,
   IconPaperclip,
@@ -23,7 +24,7 @@ import {
   IconTag,
   IconTrash,
 } from "@tabler/icons-react";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { backend, errorText } from "../backend";
 import { Avatar, Button, CategoryDot, IconButton, Marked, Menu, categories } from "../components/ui";
 import type { MenuItem } from "../components/ui";
@@ -31,7 +32,7 @@ import { longTime, shortTime } from "../lib/dates";
 import { t as translate } from "../lib/i18n";
 import { authMissing, authProblem, cleanMail, nameProblem, senderConfirmed } from "../lib/privacy";
 import { fileSize } from "../lib/search";
-import { useT } from "../lib/useT";
+import { useLang, useT } from "../lib/useT";
 import { mod } from "../lib/keys";
 import { useStore } from "../store";
 import { Composer } from "./Composer";
@@ -57,6 +58,28 @@ function trackerNote(pixels: number, links: number): string | undefined {
   ].filter(Boolean);
   return parts.length ? translate("privacy.trackerNote", { parts: parts.join(", ") }) : undefined;
 }
+
+/** Languages a message can be translated into. Names are shown in their own
+ * language, so no translation keys are needed for them. Google Translate
+ * accepts these codes. */
+const TARGET_LANGS: { code: string; name: string }[] = [
+  { code: "vi", name: "Tiếng Việt" },
+  { code: "en", name: "English" },
+  { code: "zh-CN", name: "中文（简体）" },
+  { code: "zh-TW", name: "中文（繁體）" },
+  { code: "ja", name: "日本語" },
+  { code: "ko", name: "한국어" },
+  { code: "fr", name: "Français" },
+  { code: "de", name: "Deutsch" },
+  { code: "es", name: "Español" },
+  { code: "it", name: "Italiano" },
+  { code: "pt", name: "Português" },
+  { code: "ru", name: "Русский" },
+  { code: "th", name: "ไทย" },
+  { code: "id", name: "Bahasa Indonesia" },
+  { code: "ar", name: "العربية" },
+  { code: "hi", name: "हिन्दी" },
+];
 
 /** The colour categories as one row of dots; a click switches a colour on or off. */
 function CategoryRow({ m, close }: { m: { id: number; categories: string[] }; close: () => void }) {
@@ -292,6 +315,47 @@ export function ReadingPane() {
   const { setFlags, moveMessages, deleteMessages, selectMessage, reply, setDialog, showToast, targets } = useStore.getState();
   const now = useMemo(() => new Date(), [m]);
 
+  // In-mail translation: Google only, no fallback (see translate.rs).
+  // The target defaults to the interface language; the reader can pick
+  // another one in the toolbar. The text is sent only when translating.
+  const lang = useLang();
+  const [targetLang, setTargetLang] = useState<string | null>(null);
+  const target = targetLang ?? lang;
+  const [translation, setTranslation] = useState<{ text: string; provider: string } | null>(null);
+  const [translating, setTranslating] = useState(false);
+  const [translateFailed, setTranslateFailed] = useState(false);
+  useEffect(() => {
+    setTranslation(null);
+    setTranslating(false);
+    setTranslateFailed(false);
+  }, [m?.id]);
+  const runTranslation = async (to: string) => {
+    if (!m || translating) return;
+    if (!m.plain.trim()) return;
+    setTranslating(true);
+    setTranslateFailed(false);
+    try {
+      setTranslation(await backend.translateText(m.plain, to));
+    } catch (e) {
+      setTranslateFailed(true);
+      showToast(errorText(e));
+    } finally {
+      setTranslating(false);
+    }
+  };
+  const translateBody = async () => {
+    if (translation) {
+      setTranslation(null);
+      return;
+    }
+    await runTranslation(target);
+  };
+  const pickTarget = (to: string) => {
+    setTargetLang(to);
+    // A translation already on screen follows the new target at once.
+    if (translation) void runTranslation(to);
+  };
+
   if (draft) return <Composer key={`${draft.id ?? "new"}-${draft.inReplyTo}-${draft.subject}`} className={shell} />;
   if (ready && !hasAccounts) {
     return (
@@ -410,6 +474,28 @@ export function ReadingPane() {
           </IconButton>
         )}
         <div className="ml-auto flex items-center gap-0.5">
+          <select
+            aria-label={t("reading.translateTo")}
+            title={t("reading.translateTo")}
+            value={target}
+            disabled={translating}
+            onChange={(e) => pickTarget(e.target.value)}
+            className="h-8 max-w-36 rounded-lg border border-edge bg-card px-1.5 text-xs text-ink2 outline-none hover:bg-hover focus:border-line"
+          >
+            {TARGET_LANGS.map((l) => (
+              <option key={l.code} value={l.code}>
+                {l.name}
+              </option>
+            ))}
+          </select>
+          <IconButton
+            label={translating ? t("reading.translating") : t("reading.translate")}
+            active={translation !== null && translation.provider !== "same"}
+            disabled={translating}
+            onClick={() => void translateBody()}
+          >
+            <IconLanguage size={19} />
+          </IconButton>
           {!isDraft && (
             <IconButton
               label={t("actions.reply")}
@@ -512,12 +598,32 @@ export function ReadingPane() {
         </div>
       )}
 
-      {m.html ? (
-        <HtmlBody key={`body-${m.id}`} sender={m.fromAddress} confirmed={senderConfirmed(m.auth, authServer)} html={cleaned?.html ?? m.html} note={trackerNote(cleaned?.pixels ?? 0, cleaned?.links ?? 0)} />
-      ) : (
-        <div className="selectable leading-relaxed whitespace-pre-wrap">
-          <PlainText text={m.plain} query={query} />
+      {translation && translation.provider !== "same" ? (
+        <div>
+          <div className="mb-2 flex flex-none items-center gap-2 text-xs text-ink3">
+            <span>{t("reading.translatedBy", { provider: translation.provider })}</span>
+            <button type="button" className="underline hover:text-ink" onClick={() => setTranslation(null)}>
+              {t("reading.showOriginal")}
+            </button>
+          </div>
+          <div className="selectable leading-relaxed whitespace-pre-wrap">{translation.text}</div>
         </div>
+      ) : (
+        <>
+          {translation?.provider === "same" && (
+            <p className="mb-2 text-xs text-ink3">{t("reading.alreadyLanguage")}</p>
+          )}
+          {translateFailed && (
+            <p className="mb-2 text-xs text-ink3">{t("reading.translateFailed")}</p>
+          )}
+          {m.html ? (
+            <HtmlBody key={`body-${m.id}`} sender={m.fromAddress} confirmed={senderConfirmed(m.auth, authServer)} html={cleaned?.html ?? m.html} note={trackerNote(cleaned?.pixels ?? 0, cleaned?.links ?? 0)} />
+          ) : (
+            <div className="selectable leading-relaxed whitespace-pre-wrap">
+              <PlainText text={m.plain} query={query} />
+            </div>
+          )}
+        </>
       )}
 
       {!isDraft && <QuickReply key={`reply-${m.id}`} to={m.fromName || m.fromAddress} />}
