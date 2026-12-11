@@ -7,9 +7,13 @@
 > server for it; the update check points at VN Mail's own GitHub releases;
 > Ctrl+A (Cmd+A on macOS) selects every message in the list.
 
+## 0.2.2
+
+- New: Lark Mail accounts. The "Add account" dialog has a Lark Mail tab with the right servers filled in (imap.larksuite.com:993 and smtp.larksuite.com:465 over TLS, with a Feishu option for the China tenant). Lark signs in with a dedicated password created in the Lark desktop app, not the Lark sign-in password; the dialog explains how to create it and that an admin has to allow third-party mail clients first.
+
 ## 0.2.1
 
-- Synced with upstream OpenWren 0.2.1: Outlook/Microsoft sign-in, changing an account in Settings, a layout for narrow windows, and a faster sync engine. The upstream AI features and the in-mail translation are not in VN Mail: the AI service is removed, and translation (Google Translate, rate-limited to the point of not working) is removed.
+- Synced with upstream OpenWren 0.2.1: Outlook/Microsoft sign-in, changing an account in Settings, a layout for narrow windows, and a faster sync engine. The upstream AI features are not in VN Mail: the AI service is removed. Translation (Google Translate) is kept. A mail whose attachment carries a Content-ID now shows the file again (upstream fix for #27).
 
 ## 0.2.0
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isMicrosoftAddress, isOnThisComputer, isProtonAddress, protonBridge } from "./servers";
+import { isLarkAddress, isMicrosoftAddress, isOnThisComputer, isProtonAddress, larkMail, protonBridge } from "./servers";
 
 describe("isOnThisComputer", () => {
   it("accepts loopback names and addresses", () => {
@@ -35,5 +35,23 @@ describe("isMicrosoftAddress", () => {
   });
   it("ignores other addresses", () => {
     for (const a of ["me@gmail.com", "me@notoutlook.com", "me@outlook.evil.example.org.", "outlook.com", ""]) expect(isMicrosoftAddress(a), a).toBe(false);
+  });
+});
+
+describe("larkMail", () => {
+  it("uses TLS on the standard ports for both tenants", () => {
+    expect(larkMail.larksuite.imap).toEqual({ host: "imap.larksuite.com", port: 993, security: "tls" });
+    expect(larkMail.larksuite.smtp).toEqual({ host: "smtp.larksuite.com", port: 465, security: "tls" });
+    expect(larkMail.feishu.imap).toEqual({ host: "imap.feishu.cn", port: 993, security: "tls" });
+    expect(larkMail.feishu.smtp).toEqual({ host: "smtp.feishu.cn", port: 465, security: "tls" });
+  });
+});
+
+describe("isLarkAddress", () => {
+  it("knows Lark's own domains", () => {
+    for (const a of ["me@larksuite.com", "me@Feishu.cn"]) expect(isLarkAddress(a), a).toBe(true);
+  });
+  it("ignores other addresses, including company domains on Lark", () => {
+    for (const a of ["me@company.vn", "me@gmail.com", "larksuite.com", ""]) expect(isLarkAddress(a), a).toBe(false);
   });
 });

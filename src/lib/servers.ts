@@ -45,3 +45,28 @@ export const protonBridge: Record<"imap" | "smtp", { host: string; port: number;
   imap: { host: "127.0.0.1", port: 1143, security: "none" },
   smtp: { host: "127.0.0.1", port: 1025, security: "none" },
 };
+
+/** Lark Mail's regions. Larksuite is the international tenant; Feishu is the China tenant. */
+export type LarkTenant = "larksuite" | "feishu";
+
+/**
+ * Lark Mail's servers. Lark uses a dedicated password created in the Lark desktop
+ * app (Settings > Email > Third-party email client login), not the Lark sign-in
+ * password. Both tenants use TLS on the standard ports.
+ */
+export const larkMail: Record<LarkTenant, Record<"imap" | "smtp", { host: string; port: number; security: Security }>> = {
+  larksuite: {
+    imap: { host: "imap.larksuite.com", port: 993, security: "tls" },
+    smtp: { host: "smtp.larksuite.com", port: 465, security: "tls" },
+  },
+  feishu: {
+    imap: { host: "imap.feishu.cn", port: 993, security: "tls" },
+    smtp: { host: "smtp.feishu.cn", port: 465, security: "tls" },
+  },
+};
+
+/** True for Lark's own domains. Most Lark addresses use a company domain, so this only catches the obvious ones. */
+export function isLarkAddress(address: string): boolean {
+  const domain = (address.trim().split("@")[1] ?? "").toLowerCase();
+  return ["larksuite.com", "feishu.cn"].includes(domain);
+}

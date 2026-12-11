@@ -2,12 +2,13 @@ import { IconX } from "@tabler/icons-react";
 import { useEffect, useState } from "react";
 import { backend, errorText } from "../backend";
 import { Button, Chip, IconButton, fieldBox, fieldCaption } from "../components/ui";
-import { isMicrosoftAddress, isOnThisComputer, isProtonAddress, protonBridge } from "../lib/servers";
+import { isLarkAddress, isMicrosoftAddress, isOnThisComputer, isProtonAddress, larkMail, protonBridge } from "../lib/servers";
+import type { LarkTenant } from "../lib/servers";
 import { useT } from "../lib/useT";
 import { useStore } from "../store";
 import type { Provider, Security, ServerSettings } from "../types";
 
-type Kind = "imap" | "google" | "microsoft" | "proton";
+type Kind = "imap" | "google" | "microsoft" | "proton" | "lark";
 
 const ports: Record<"imap" | "smtp", Record<Security, number>> = {
   imap: { tls: 993, starttls: 143, none: 143 },
@@ -30,6 +31,9 @@ export interface Server {
 
 /** Proton Mail Bridge's servers, marked as typed so the address does not replace them. */
 const bridgeServer = (protocol: "imap" | "smtp"): Server => ({ ...protonBridge[protocol], port: String(protonBridge[protocol].port), edited: true });
+
+/** Lark Mail's servers for one tenant, marked as typed so the address does not replace them. */
+const larkServer = (tenant: LarkTenant, protocol: "imap" | "smtp"): Server => ({ ...larkMail[tenant][protocol], port: String(larkMail[tenant][protocol].port), edited: true });
 
 /** The servers guessed from the address, as for a new IMAP account. */
 const guessedServer = (protocol: "imap" | "smtp", address: string): Server => ({ host: guessHost(address, protocol), port: String(ports[protocol].tls), security: "tls", edited: false });
@@ -97,7 +101,7 @@ export const validPort = (s: Server) => Number.isInteger(Number(s.port)) && Numb
  * What was typed, kept while VN Mail runs so that closing the dialog after a
  * failed attempt does not lose it. Kept in memory only, and forgotten once the account is added.
  */
-let remembered: { kind: Kind; address: string; name: string; password: string; mail: Servers; bridge: Servers } | null = null;
+let remembered: { kind: Kind; address: string; name: string; password: string; mail: Servers; bridge: Servers; lark: Servers; larkTenant: LarkTenant } | null = null;
 
 let preferred: Kind | null = null;
 
@@ -126,14 +130,16 @@ export function AddAccount() {
   const [address, setAddress] = useState(remembered?.address ?? "");
   const [name, setName] = useState(remembered?.name ?? "");
   const [password, setPassword] = useState(remembered?.password ?? "");
-  // The IMAP and Proton Mail tabs each keep their own servers, so visiting one never changes the other.
+  // The IMAP, Proton Mail and Lark Mail tabs each keep their own servers, so visiting one never changes the other.
   const [mail, setMail] = useState<Servers>(() => remembered?.mail ?? { incoming: guessedServer("imap", ""), outgoing: guessedServer("smtp", "") });
   const [bridge, setBridge] = useState<Servers>(() => remembered?.bridge ?? { incoming: bridgeServer("imap"), outgoing: bridgeServer("smtp") });
-  const { incoming, outgoing } = kind === "proton" ? bridge : mail;
-  const setServers = kind === "proton" ? setBridge : setMail;
+  const [larkTenant, setLarkTenantState] = useState<LarkTenant>(() => remembered?.larkTenant ?? "larksuite");
+  const [lark, setLark] = useState<Servers>(() => remembered?.lark ?? { incoming: larkServer(remembered?.larkTenant ?? "larksuite", "imap"), outgoing: larkServer(remembered?.larkTenant ?? "larksuite", "smtp") });
+  const { incoming, outgoing } = kind === "proton" ? bridge : kind === "lark" ? lark : mail;
+  const setServers = kind === "proton" ? setBridge : kind === "lark" ? setLark : setMail;
   const setIncoming = (incoming: Server) => setServers((s) => ({ ...s, incoming }));
   const setOutgoing = (outgoing: Server) => setServers((s) => ({ ...s, outgoing }));
-  remembered = { kind, address, name, password, mail, bridge };
+  remembered = { kind, address, name, password, mail, bridge, lark, larkTenant };
   // Gmail has two ways in. An app password works for everyone; Google sign-in needs the user's own client ID.
   const [googleWay, setGoogleWay] = useState<"password" | "oauth">("password");
   const [busy, setBusy] = useState(false);
@@ -148,6 +154,11 @@ export function AddAccount() {
   function changeKind(next: Kind) {
     setKind(next);
     setError("");
+  }
+
+  function changeLarkTenant(next: LarkTenant) {
+    setLarkTenantState(next);
+    setLark({ incoming: larkServer(next, "imap"), outgoing: larkServer(next, "smtp") });
   }
 
   function changeAddress(value: string) {
@@ -235,6 +246,9 @@ export function AddAccount() {
           <Chip on={kind === "proton"} onClick={() => changeKind("proton")}>
             Proton Mail
           </Chip>
+          <Chip on={kind === "lark"} onClick={() => changeKind("lark")}>
+            Lark Mail
+          </Chip>
           <Chip on={kind === "imap"} onClick={() => changeKind("imap")}>
             IMAP
           </Chip>
@@ -256,7 +270,7 @@ export function AddAccount() {
           {!guided && (
             <div>
               <label className={fieldCaption} htmlFor="aa-password">
-                {t("account.password")}
+                {kind === "lark" ? t("account.larkPassword") : t("account.password")}
               </label>
               <input id="aa-password" type="password" value={password} onChange={(e) => setPassword(e.target.value)} className={fieldBox} autoComplete="off" />
             </div>
@@ -336,6 +350,14 @@ export function AddAccount() {
             </button>
           </p>
         )}
+        {kind === "imap" && isLarkAddress(address) && (
+          <p className="mt-2 text-xs text-ink2">
+            {t("account.larkHint")}{" "}
+            <button type="button" className="text-brand underline" onClick={() => changeKind("lark")}>
+              {t("account.larkHintAction")}
+            </button>
+          </p>
+        )}
         {kind === "proton" && (
           <div className="mt-3 rounded-[10px] bg-canvas px-3.5 py-3 text-[13px] text-ink2">
             <div className="mb-1.5 text-ink">Proton Mail needs Proton Mail Bridge</div>
@@ -349,6 +371,28 @@ export function AddAccount() {
               <li>Copy the password Bridge shows for this address. Your Proton password does not work here.</li>
               <li>The servers below are Bridge's defaults. If you changed the ports in Bridge, change them here too.</li>
             </ol>
+          </div>
+        )}
+        {kind === "lark" && (
+          <div className="mt-3 rounded-[10px] bg-canvas px-3.5 py-3 text-[13px] text-ink2">
+            <div className="mb-1.5 text-ink">{t("account.larkTitle")}</div>
+            <ol className="list-decimal space-y-1 pl-5">
+              <li>{t("account.larkStep1")}</li>
+              <li>{t("account.larkStep2")}</li>
+              <li>{t("account.larkStep3")}</li>
+            </ol>
+            <button type="button" className="mt-2 text-brand underline" onClick={() => void backend.openLink("https://www.larksuite.com/hc/en-US/articles/378111206512-log-in-to-lark-mail-through-a-third-party-email-client")}>
+              {t("account.larkHelpLink")}
+            </button>
+            <div className="mt-3">
+              <label className={fieldCaption} htmlFor="aa-lark-tenant">
+                {t("account.larkTenant")}
+              </label>
+              <select id="aa-lark-tenant" value={larkTenant} className={fieldBox} onChange={(e) => changeLarkTenant(e.target.value as LarkTenant)}>
+                <option value="larksuite">{t("account.larkTenantGlobal")}</option>
+                <option value="feishu">{t("account.larkTenantFeishu")}</option>
+              </select>
+            </div>
           </div>
         )}
         {!guided && (
