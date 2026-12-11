@@ -14,7 +14,7 @@ pub enum Security {
 }
 
 /// How to reach one server (IMAP or SMTP).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerSettings {
     pub host: String,
@@ -40,21 +40,54 @@ impl ServerSettings {
         }
         Ok(())
     }
+
+    /// An error message, with a way out when a server on this computer sends a
+    /// certificate VN Mail does not accept. Mail bridges such as Proton Mail Bridge make
+    /// their own certificate, and their connection never leaves this computer.
+    pub fn explain_certificate_error(&self, message: String) -> crate::error::Error {
+        if self.is_on_this_computer() && message.to_ascii_lowercase().contains("certificate") {
+            return crate::error::Error(format!(
+                "{message}. A mail bridge on this computer, such as Proton Mail Bridge, uses its own certificate. Choose \"None (not secure)\" for it: the connection stays on this computer."
+            ));
+        }
+        crate::error::Error(message)
+    }
 }
 
 pub type ImapSettings = ServerSettings;
 
 /// What is stored in `accounts.settings`: IMAP for incoming mail, SMTP for outgoing mail.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountSettings {
     #[serde(default)]
     pub imap: Option<ServerSettings>,
     #[serde(default)]
     pub smtp: Option<ServerSettings>,
-    /// Sign in with a Google OAuth token instead of a password.
+    /// Sign in in the browser (OAuth) instead of with a password.
     #[serde(default)]
     pub oauth: bool,
+    /// Who the browser sign-in is with. Accounts saved before Microsoft sign-in existed
+    /// have none and are Google's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+}
+
+/// A mail provider with its own browser sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Google,
+    Microsoft,
+}
+
+impl Provider {
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::Google => "Google",
+            Provider::Microsoft => "Microsoft",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +95,20 @@ pub struct AccountSettings {
 pub struct NewAccount {
     pub address: String,
     pub display_name: String,
+    pub password: String,
+    #[serde(default)]
+    pub imap: Option<ServerSettings>,
+    #[serde(default)]
+    pub smtp: Option<ServerSettings>,
+}
+
+/// What the edit form sends back. The address and the incoming server's name and login are
+/// the mailbox itself and are not changed here. An empty password keeps the saved one.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUpdate {
+    pub display_name: String,
+    #[serde(default)]
     pub password: String,
     #[serde(default)]
     pub imap: Option<ServerSettings>,
@@ -136,12 +183,15 @@ pub struct Signature {
     pub id: i64,
     pub name: String,
     pub html: String,
-    /// "text", "left" (image left of the text) or "above".
+    /// "text", "left" (image left of the text), "above" or "below".
     #[serde(default)]
     pub layout: String,
     /// The signature's picture as a data URL, or empty.
     #[serde(default)]
     pub image: String,
+    /// True when the user wrote the HTML by hand, so the editor shows its source.
+    #[serde(default)]
+    pub raw_html: bool,
     /// Stored picture size in px, when known (saved when the picture was picked).
     #[serde(default)]
     pub image_width: Option<i64>,
@@ -173,6 +223,13 @@ pub struct Account {
     pub kind: String,
     /// The mail server whose sender checks this account trusts; None until enough mail has been seen.
     pub auth_server: Option<String>,
+    /// True when the account signs in in the browser, so its address and servers are the provider's.
+    pub oauth: bool,
+    /// The servers it uses, as the form that edits it shows them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imap: Option<ServerSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smtp: Option<ServerSettings>,
 }
 
 #[derive(Debug, Serialize)]
@@ -271,7 +328,7 @@ pub struct Progress {
     pub message: String,
 }
 
-/// How an account proves who it is: a password, or a Google OAuth access token.
+/// How an account proves who it is: a password, or an OAuth access token.
 pub enum Secret {
     Password(String),
     OAuthToken(String),
@@ -315,10 +372,35 @@ pub struct Unsubscribe {
 }
 
 impl AccountSettings {
+    /// Who the account signs in with in the browser, or none for a password.
+    pub fn provider(&self) -> Option<Provider> {
+        self.oauth.then(|| self.provider.unwrap_or(Provider::Google))
+    }
+
+    /// The account kind the interface shows: "gmail", "outlook" or "imap".
+    pub fn kind(&self) -> &'static str {
+        match self.provider() {
+            Some(Provider::Microsoft) => "outlook",
+            _ if self.is_gmail() => "gmail",
+            _ => "imap",
+        }
+    }
+
+    /// The kind as the accounts table accepts it. The table knows no "outlook";
+    /// an Outlook account is an IMAP account there and is told apart by its settings.
+    pub fn stored_kind(&self) -> &'static str {
+        if self.is_gmail() { "gmail" } else { "imap" }
+    }
+
+    /// True when the provider files a copy of every sent message itself, so none must be added.
+    /// Gmail does, and so does Microsoft for mail sent with its own sign-in.
+    pub fn files_sent_mail(&self) -> bool {
+        self.is_gmail() || self.provider() == Some(Provider::Microsoft)
+    }
+
     /// True for a Gmail mailbox, whether it signs in with Google or with an app password.
-    /// Gmail files a copy of every sent message itself, so none must be added.
     pub fn is_gmail(&self) -> bool {
-        self.oauth || self.imap.as_ref().is_some_and(|imap| matches!(imap.host.trim().to_ascii_lowercase().as_str(), "imap.gmail.com" | "imap.googlemail.com"))
+        self.provider() == Some(Provider::Google) || self.imap.as_ref().is_some_and(|imap| matches!(imap.host.trim().to_ascii_lowercase().as_str(), "imap.gmail.com" | "imap.googlemail.com"))
     }
 }
 

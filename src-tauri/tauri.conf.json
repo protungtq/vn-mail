@@ -12,7 +12,8 @@
         "minWidth": 900,
         "title": "VN Mail",
         "visible": false,
-        "width": 1200
+        "width": 1200,
+        "dragDropEnabled": false
       }
     ]
   },
@@ -68,5 +69,5 @@
     }
   },
   "productName": "VN Mail",
-  "version": "0.1.17"
+  "version": "0.2.1"
 }

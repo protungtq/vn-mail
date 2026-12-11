@@ -1,6 +1,7 @@
 import { IconBold, IconItalic, IconLink, IconList, IconListNumbers, IconUnderline } from "@tabler/icons-react";
-import { EditorContent, useEditor } from "@tiptap/react";
+import { Editor, EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
+import { useEffect } from "react";
 import type { ReactNode } from "react";
 import { useT } from "../lib/useT";
 
@@ -13,6 +14,8 @@ interface Props {
   className?: string;
   /** Extra controls at the right end of the toolbar. */
   toolbarEnd?: ReactNode;
+  /** Hands out the editor once it exists, for a caller that puts text in or reads the selection. */
+  onEditor?: (editor: Editor) => void;
 }
 
 function Tool({ label, active, onClick, children }: { label: string; active: boolean; onClick: () => void; children: ReactNode }) {
@@ -32,17 +35,50 @@ function Tool({ label, active, onClick, children }: { label: string; active: boo
   );
 }
 
+const extensions = [StarterKit.configure({ link: { openOnClick: false } })];
+
+/** HTML as the editor would keep it: what it cannot hold (tables, colours, pictures) is gone. */
+export function editorHtml(html: string): string {
+  const editor = new Editor({ element: null, extensions, content: html });
+  const kept = editor.isEmpty ? "" : editor.getHTML();
+  editor.destroy();
+  return kept;
+}
+
+/** Put the cursor in the rich-text editor inside `container`, if it has one. */
+export function focusRichText(container: ParentNode | null | undefined) {
+  container?.querySelector<HTMLElement>(".ProseMirror")?.focus();
+}
+
 /** Rich-text editor for the composer and the signature editor. */
-export function RichText({ initial, onChange, label, autoFocus, className = "", toolbarEnd }: Props) {
+export function RichText({ initial, onChange, label, autoFocus, className = "", toolbarEnd, onEditor }: Props) {
   const t = useT();
   const editor = useEditor({
-    extensions: [StarterKit.configure({ link: { openOnClick: false } })],
+    extensions,
     content: initial,
     autofocus: autoFocus ? "start" : false,
     editorProps: { attributes: { "aria-label": label, class: "selectable outline-none min-h-full" } },
     onUpdate: ({ editor }) => onChange(editor.isEmpty ? "" : editor.getHTML()),
   });
-  if (!editor) return null;
+  // The editor does not redraw this component as the text changes, so the buttons would keep
+  // the state of the first render. Watch just these flags: a redraw only when one of them changes.
+  const active = useEditorState({
+    editor,
+    selector: ({ editor }) =>
+      editor && {
+        bold: editor.isActive("bold"),
+        italic: editor.isActive("italic"),
+        underline: editor.isActive("underline"),
+        bulletList: editor.isActive("bulletList"),
+        orderedList: editor.isActive("orderedList"),
+        link: editor.isActive("link"),
+      },
+  });
+  // The editor that is in use: in development React makes one, discards it and makes another.
+  useEffect(() => {
+    if (editor) onEditor?.(editor);
+  }, [editor]);
+  if (!editor || !active) return null;
   const chain = () => editor.chain().focus();
 
   function link() {
@@ -53,28 +89,31 @@ export function RichText({ initial, onChange, label, autoFocus, className = "", 
 
   return (
     <div className={`flex min-h-0 flex-col ${className}`}>
-      <div className="mb-2 flex flex-none flex-wrap items-center gap-1 rounded-[10px] bg-canvas px-2 py-1" role="toolbar" aria-label={t("editor.formatting")}>
-        <Tool label={t("editor.bold")} active={editor.isActive("bold")} onClick={() => chain().toggleBold().run()}>
+      {/* The text comes first in the page so Tab from the field above goes straight into it,
+          as in other mail apps; the toolbar is drawn above it and is the next Tab stop after it. */}
+      {/* Scrolling to the end of the text stops there: it does not go on to scroll the message behind the box. */}
+      <EditorContent editor={editor} className="rich min-h-0 flex-1 overflow-y-auto overscroll-contain leading-relaxed" />
+      <div className="order-first mb-2 flex flex-none flex-wrap items-center gap-1 rounded-[10px] bg-canvas px-2 py-1" role="toolbar" aria-label={t("editor.formatting")}>
+        <Tool label={t("editor.bold")} active={active.bold} onClick={() => chain().toggleBold().run()}>
           <IconBold size={17} />
         </Tool>
-        <Tool label={t("editor.italic")} active={editor.isActive("italic")} onClick={() => chain().toggleItalic().run()}>
+        <Tool label={t("editor.italic")} active={active.italic} onClick={() => chain().toggleItalic().run()}>
           <IconItalic size={17} />
         </Tool>
-        <Tool label={t("editor.underline")} active={editor.isActive("underline")} onClick={() => chain().toggleUnderline().run()}>
+        <Tool label={t("editor.underline")} active={active.underline} onClick={() => chain().toggleUnderline().run()}>
           <IconUnderline size={17} />
         </Tool>
-        <Tool label={t("editor.bulletList")} active={editor.isActive("bulletList")} onClick={() => chain().toggleBulletList().run()}>
+        <Tool label={t("editor.bulletList")} active={active.bulletList} onClick={() => chain().toggleBulletList().run()}>
           <IconList size={17} />
         </Tool>
-        <Tool label={t("editor.numberedList")} active={editor.isActive("orderedList")} onClick={() => chain().toggleOrderedList().run()}>
+        <Tool label={t("editor.numberedList")} active={active.orderedList} onClick={() => chain().toggleOrderedList().run()}>
           <IconListNumbers size={17} />
         </Tool>
-        <Tool label={t("editor.link")} active={editor.isActive("link")} onClick={link}>
+        <Tool label={t("editor.link")} active={active.link} onClick={link}>
           <IconLink size={17} />
         </Tool>
-        {toolbarEnd && <div className="ml-auto flex items-center gap-2">{toolbarEnd}</div>}
+        {toolbarEnd && <div className="ml-auto flex min-w-0 items-center gap-1">{toolbarEnd}</div>}
       </div>
-      <EditorContent editor={editor} className="rich min-h-0 flex-1 overflow-y-auto leading-relaxed" />
     </div>
   );
 }

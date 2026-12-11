@@ -1,6 +1,9 @@
 /** Shapes shared with the Rust core (src-tauri/src/model.rs). */
 
-export type AccountKind = "gmail" | "imap";
+export type AccountKind = "gmail" | "outlook" | "imap";
+
+/** A mail provider with its own browser sign-in. */
+export type Provider = "google" | "microsoft";
 
 export interface Account {
   id: number;
@@ -9,6 +12,11 @@ export interface Account {
   kind: AccountKind;
   /** The mail server whose sender checks this account trusts; null until enough mail has been seen. */
   authServer: string | null;
+  /** True when it signs in in the browser, so its address and servers are the provider's. */
+  oauth?: boolean;
+  /** The servers it uses; the form that edits an account fills itself from them. */
+  imap?: ServerSettings;
+  smtp?: ServerSettings;
 }
 
 export type FolderRole = "inbox" | "drafts" | "sent" | "trash" | "junk" | "archive" | "custom";
@@ -101,6 +109,14 @@ export interface NewAccount {
   smtp: ServerSettings | null;
 }
 
+/** An account changed in the edit form. An empty password keeps the saved one. */
+export interface AccountUpdate {
+  displayName: string;
+  password: string;
+  imap: ServerSettings | null;
+  smtp: ServerSettings | null;
+}
+
 /** A message being written. */
 export interface Draft {
   /** Set once the draft has been saved on this computer. */
@@ -118,10 +134,18 @@ export interface Draft {
   quote: string;
   inReplyTo: string | null;
   references: string | null;
+  /**
+   * When replying: the message answered. Finds the draft again when that message has no Message-ID.
+   * The id is the one on this computer, which a later message can get once this one is deleted,
+   * so the date and the sender are kept to tell them apart.
+   */
+  replyTo?: { id: number; date: number; from: string };
   /** Paths of files to attach. */
   attachments: string[];
   /** True for replies and forwards, which may use a different default signature. */
   isReply: boolean;
+  /** The signature chosen for this draft (null: none). Unset: the account's default. */
+  signatureId?: number | null;
   /** When forwarding: the original message and which of its attachments go along. */
   forwarded?: { messageId: number; items: { index: number; name: string; size: number }[] };
 }
@@ -162,10 +186,12 @@ export interface SavedSignature {
   id: number;
   name: string;
   html: string;
-  /** Text only, or a picture left of or above the text. */
-  layout: "text" | "left" | "above";
+  /** Text only, or a picture left of, above or below the text. */
+  layout: "text" | "left" | "above" | "below";
   /** The picture as a data URL, or empty. */
   image: string;
+  /** True when the HTML was written by hand; the editor then shows its source. */
+  rawHtml: boolean;
   /** Stored picture size in px, when known (saved when the picture was picked). */
   imageWidth?: number;
   /** Stored picture size in px, when known (saved when the picture was picked). */
@@ -216,3 +242,4 @@ export interface Flags {
   flagged?: boolean;
   pinned?: boolean;
 }
+

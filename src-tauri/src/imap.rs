@@ -1,6 +1,7 @@
 //! Talking to an IMAP server: connecting, listing folders, fetching.
 
 use std::fmt::Debug;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ pub type Session = async_imap::Session<Box<dyn IoStream>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-pub(crate) async fn tls(host: &str, tcp: TcpStream) -> Result<Box<dyn IoStream>> {
+pub(crate) async fn tls(host: &str, tcp: impl IoStream + 'static) -> Result<Box<dyn IoStream>> {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
     let name = rustls_pki_types::ServerName::try_from(host.to_string())?;
@@ -38,12 +39,24 @@ impl async_imap::Authenticator for XOAuth2 {
     }
 }
 
+/// A server name that could not be looked up. A wrong name and a computer with no working
+/// resolver fail alike, so point at both rather than blaming the setting.
+fn unresolvable(host: &str) -> Error {
+    Error(format!("{} could not be looked up. Check the incoming server in Settings, Accounts, and that this computer is online.", host.trim()))
+}
+
 async fn open(settings: &ImapSettings, secret: &Secret) -> Result<Session> {
     settings.check_security()?;
-    let tcp = TcpStream::connect((settings.host.as_str(), settings.port)).await?;
+    // An address needs no lookup; a name is looked up once here, so a typo is told apart
+    // from a server that refused the connection.
+    if settings.host.trim().parse::<IpAddr>().is_err() && tokio::net::lookup_host((settings.host.as_str(), settings.port)).await.is_err() {
+        return Err(unresolvable(&settings.host));
+    }
+    // Fails instead of hanging when the connection dies quietly (see network.rs).
+    let tcp = crate::network::Watched::new(TcpStream::connect((settings.host.as_str(), settings.port)).await?);
     let client = match settings.security {
         Security::Tls => {
-            let mut client = async_imap::Client::new(tls(&settings.host, tcp).await?);
+            let mut client = async_imap::Client::new(tls(&settings.host, tcp).await.map_err(|e| settings.explain_certificate_error(e.0))?);
             client.read_response().await?.ok_or(Error("The server closed the connection.".into()))?;
             client
         }
@@ -51,7 +64,7 @@ async fn open(settings: &ImapSettings, secret: &Secret) -> Result<Session> {
             let mut plain = async_imap::Client::new(tcp);
             plain.read_response().await?.ok_or(Error("The server closed the connection.".into()))?;
             plain.run_command_and_check_ok("STARTTLS", None).await?;
-            async_imap::Client::new(tls(&settings.host, plain.into_inner()).await?)
+            async_imap::Client::new(tls(&settings.host, plain.into_inner()).await.map_err(|e| settings.explain_certificate_error(e.0))?)
         }
         Security::None => {
             let mut client = async_imap::Client::new(Box::new(tcp) as Box<dyn IoStream>);
@@ -67,7 +80,7 @@ async fn open(settings: &ImapSettings, secret: &Secret) -> Result<Session> {
         Secret::OAuthToken(token) => client
             .authenticate("XOAUTH2", XOAuth2(crate::oauth::xoauth2(&settings.username, token)))
             .await
-            .map_err(|(e, _)| Error(format!("The server did not accept the Google sign-in: {e}"))),
+            .map_err(|(e, _)| Error(format!("The server did not accept the browser sign-in: {e}"))),
     }
 }
 

@@ -6,7 +6,8 @@ import { getLanguage, langOf, setCurrentLanguage, t } from "./lib/i18n";
 import { parseMailto } from "./lib/mailto";
 import { cleanMail } from "./lib/privacy";
 import { SIGNATURE_CID, hasPicture, signatureHtml } from "./lib/signature";
-import { whatsNew } from "./lib/whatsNew";
+import { HIGHLIGHTS } from "./lib/highlights";
+import { highlightFor, whatsNew } from "./lib/whatsNew";
 import type { WhatsNew } from "./lib/whatsNew";
 import type {
   Account,
@@ -26,7 +27,7 @@ import type {
 export type Tab = "focused" | "other";
 /** Narrows a folder's list to unread or flagged mail. */
 export type Only = "all" | "unread" | "flagged" | "other";
-export type SettingsPage = "accounts" | "signatures" | "sync" | "appearance" | "privacy" | "rules" | "notifications" | "about" | "sponsor";
+export type SettingsPage = "accounts" | "signatures" | "mail" | "sync" | "appearance" | "privacy" | "rules" | "notifications" | "startup" | "about" | "sponsor";
 
 export interface Toast {
   id: number;
@@ -77,9 +78,15 @@ interface State {
   filters: SearchFilters;
   /** The open draft, or null when the composer is closed. */
   draft: Draft | null;
+  /** Put the cursor in the composer when it opens. Not when a draft is only selected in the list. */
+  composeFocus: boolean;
+  /** Discards the draft open in the composer, as its bin button does; set while the composer is open. */
+  discardOpenDraft: (() => Promise<void>) | null;
   /** Drafts saved on this computer, newest first. */
   drafts: StoredDraft[];
   dialog: "add-account" | "settings" | null;
+  /** The account being changed in the edit form, shown over Settings. */
+  editingAccount: Account | null;
   /** True while the first-run welcome screens are showing. */
   welcome: boolean;
   /** The message whose source (headers and raw text) is being inspected, if any. */
@@ -112,6 +119,8 @@ interface State {
   prefetch: (id: number) => void;
   /** Open a message. `mode` extends the selection instead (Ctrl- or Shift-click). */
   selectMessage: (id: number, mode?: "single" | "toggle" | "range") => Promise<void>;
+  /** Leave the open message or draft, back to the list. A draft is saved as the composer closes. */
+  closeMessage: () => void;
   /** Select every message in the list, as shown. */
   selectAll: () => void;
   /** Move to the next (1) or previous (-1) message in the list. */
@@ -137,10 +146,16 @@ interface State {
   reply: (kind: "reply" | "reply-all" | "forward", html?: string) => void;
   /** Send a short reply to the open message straight from the reading pane. */
   quickReply: (text: string) => Promise<void>;
+  /** Open the full composer to forward the open message. */
+  forward: () => void;
+  /** The latest request to open the reply box above the open message (Reply, Reply all); `n` counts them. */
+  replyRequest: { n: number; everyone: boolean };
+  openReply: (everyone?: boolean) => void;
   closeCompose: () => void;
   /** Keep a draft on this computer. Returns its id. */
   saveDraft: (draft: Draft) => Promise<number>;
   deleteDraft: (id: number) => Promise<void>;
+  /** Show a draft in the composer, without putting the cursor in it. */
   openDraft: (id: number) => void;
   toggleFavorite: (folder: Folder) => Promise<void>;
   markFolderRead: (folder: Folder) => Promise<void>;
@@ -153,7 +168,12 @@ interface State {
   /** Ask the sender of the open mailing to stop writing. */
   unsubscribe: () => Promise<void>;
   setDialog: (dialog: State["dialog"], page?: SettingsPage) => void;
+  /** Open the edit form on an account, or close it with null. */
+  editAccount: (account: Account | null) => void;
+  /** Ask one account to try again now, after a failed sync. */
+  retryAccount: (id: number) => Promise<void>;
   showSource: (id: number | null) => void;
+  /** Shows or leaves the welcome screens. */
   setWelcome: (on: boolean) => void;
   showToast: (text: string, action?: Toast["action"], sendsAt?: number) => void;
   dismissToast: () => void;
@@ -165,7 +185,6 @@ export const noFilters: SearchFilters = { accountId: null, hasAttachment: false,
 // Only the latest request of each kind may write its result.
 let listRequest = 0;
 let detailRequest = 0;
-let searchTimer: ReturnType<typeof setTimeout> | undefined;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 let toastId = 0;
@@ -212,6 +231,28 @@ function prefetch(ids: number[]) {
 const escapeHtml = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 
+/** A message's text as plain paragraphs the writer can edit. */
+function textParagraphs(m: MessageDetail): string {
+  // A message with only an HTML part still has its text: the engine derives it.
+  const text = m.plain.trim() || new DOMParser().parseFromString(m.html ?? "", "text/html").body.textContent?.trim() || "";
+  return text
+    .split(/\n{2,}/)
+    .map((p) => `<p>${escapeHtml(p.trim()).replace(/\n/g, "<br>")}</p>`)
+    .join("");
+}
+
+/** The full date: "Today" would be wrong by the time the mail is read. */
+const fullDate = (m: MessageDetail) => new Date(m.date * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+/**
+ * The message being answered, quoted as text under the reply: who wrote it and when, then
+ * its text. It goes into the editor, so the writer can shorten it, answer between its lines
+ * or remove it before sending.
+ */
+function quotedText(m: MessageDetail): string {
+  return `<p>On ${fullDate(m)}, ${escapeHtml(m.fromName || m.fromAddress)} wrote:</p><blockquote>${textParagraphs(m)}</blockquote>`;
+}
+
 /** The original message as it is quoted under a reply or forward. */
 function quoteOf(m: MessageDetail, forward: boolean): string {
   const when = longTime(new Date(m.date * 1000), new Date());
@@ -222,10 +263,23 @@ function quoteOf(m: MessageDetail, forward: boolean): string {
   return `${intro}<blockquote style="margin:0 0 0 8px;padding-left:10px;border-left:3px solid #e3e6ea">${body}</blockquote>`;
 }
 
+/** The marker line a forwarded message starts with (kept from the old AI helpers: it is also how a forward is recognised in a draft). */
+const FORWARD_MARK = "---------- Forwarded message ----------";
+
+/** The quoted or forwarded tail of a draft's HTML, so the signature goes before it, not under it. */
+function quotedTail(html: string): string {
+  const forward = html.indexOf(`<p>${FORWARD_MARK}`);
+  const quote = html.indexOf("<blockquote");
+  if (quote < 0 || (forward >= 0 && forward < quote)) return forward >= 0 ? html.slice(forward) : "";
+  const before = html.slice(0, quote);
+  const intro = before.lastIndexOf("<p>");
+  return html.slice(intro >= 0 && /wrote:<\/p>$/.test(before) ? intro : quote);
+}
+
 /**
  * A message as text the writer can edit, for forwarding: who sent it and when,
- * then its text as plain paragraphs. Unlike a reply's quote this goes into the
- * editor, so it can be shortened or corrected before it is sent on.
+ * then its text as plain paragraphs. It goes into the editor, so it can be
+ * shortened or corrected before it is sent on.
  */
 function forwardedText(m: MessageDetail): string {
   // The full date: "Today" would be wrong by the time the forward is read.
@@ -241,6 +295,32 @@ function forwardedText(m: MessageDetail): string {
 }
 
 const prefixed = (prefix: string, subject: string) => (new RegExp(`^${prefix}:`, "i").test(subject) ? subject : `${prefix}: ${subject}`);
+
+/** Who a reply to `m` goes to: the sender, and with `everyone` also the other recipients, leaving out `own` (the account's address). */
+export function replyRecipients(m: MessageDetail, everyone: boolean, own: string): { to: string; cc: string } {
+  const sender = m.fromName && m.fromName !== m.fromAddress ? `${m.fromName.replace(/[,;<>"]/g, " ")} <${m.fromAddress}>` : m.fromAddress;
+  if (!everyone) return { to: sender, cc: "" };
+  const notMe = (list: string) => list.split(",").map((x) => x.trim()).filter((x) => x && !x.toLowerCase().includes(own.toLowerCase())).join(", ");
+  return { to: [sender, notMe(m.toAddresses)].filter(Boolean).join(", "), cc: notMe(m.ccAddresses) };
+}
+
+/** A reply to the sender of `m`, with nothing typed yet: an empty line, and the message quoted under it. */
+export function replyDraft(m: MessageDetail): Draft {
+  return {
+    accountId: m.accountId,
+    ...replyRecipients(m, false, ""),
+    bcc: "",
+    subject: prefixed("Re", m.subject),
+    html: `<p></p>${quotedText(m)}`,
+    // Replies saved by earlier versions keep their quote here, apart from the text.
+    quote: "",
+    inReplyTo: m.messageIdHeader,
+    references: [m.references, m.messageIdHeader].filter(Boolean).join(" ") || null,
+    replyTo: { id: m.id, date: m.date, from: m.fromAddress },
+    attachments: [],
+    isReply: true,
+  };
+}
 
 export const useStore = create<State>((set, get) => {
   /** What the list chips ask for: (Focused / Other split, unread or flagged only). "Other" is the mailings of an inbox. */
@@ -336,8 +416,12 @@ export const useStore = create<State>((set, get) => {
     query: "",
     filters: noFilters,
     draft: null,
+    composeFocus: true,
+    discardOpenDraft: null,
     drafts: [],
+    replyRequest: { n: 0, everyone: false },
     dialog: null,
+    editingAccount: null,
     sourceOf: null,
     welcome: false,
     settingsPage: "accounts",
@@ -371,17 +455,18 @@ export const useStore = create<State>((set, get) => {
       void info.then((i) => i && set({ systemFont: { family: i.systemFont, light: i.systemFontLight } }));
       await Promise.all([get().refresh(), get().loadPreferences()]);
       // A first start (no account yet, welcome never finished) opens on the welcome screens.
-      const firstStart = get().accounts.length === 0 && get().settings.onboarded !== "yes";
+      // In the browser preview, "?welcome" shows the welcome screens although the sample has accounts.
+      const firstStart = (get().accounts.length === 0 && get().settings.onboarded !== "yes") || (!backend.real && location.search.includes("welcome"));
       set({ ready: true, welcome: firstStart });
       // An installation with accounts never sees the welcome screen. Record it as done:
       // the usage count waits for that.
       if (!firstStart && get().settings.onboarded !== "yes") void get().setSetting("onboarded", "yes");
       // After an update, say what is new. The preview has no version: add ?whatsnew to see it.
-      const version = (await info)?.version ?? (!backend.real && location.search.includes("whatsnew") ? "0.1.4" : null);
+      const version = (await info)?.version ?? (!backend.real && location.search.includes("whatsnew") ? "0.2.0" : null);
       if (version) {
         const seen = backend.real ? (get().settings.seen_version ?? null) : "0.1.3";
         const news = whatsNew(version, seen, firstStart);
-        if (news) set({ whatsNew: news });
+        if (news) set({ whatsNew: { ...news, highlight: highlightFor(version, seen, HIGHLIGHTS) } });
         else if (seen !== version) void get().setSetting("seen_version", version);
       }
       // Two frames later the first list is on screen; the engine may be timing that.
@@ -407,7 +492,7 @@ export const useStore = create<State>((set, get) => {
     },
 
     loadPreferences: async () => {
-      const keys = ["theme", "color_theme", "density", "body_days", "sync_interval_minutes", "notifications", "undo_seconds", "google_client_id", "google_client_secret", "block_trackers", "phishing_warnings", "brand_logos", "close_to_tray", "start_at_login", "focused_inbox", "image_senders", "blocked_senders", "font", "text_size", "time_format", "language", "onboarded", "usage_stats", "update_check", "thread_collapsed", "seen_version"];
+      const keys = ["theme", "color_theme", "density", "body_days", "sync_interval_minutes", "notifications", "undo_seconds", "google_client_id", "google_client_secret", "microsoft_client_id", "block_trackers", "phishing_warnings", "brand_logos", "close_to_tray", "start_at_login", "focused_inbox", "image_senders", "blocked_senders", "font", "text_size", "time_format", "language", "onboarded", "usage_stats", "update_check", "thread_collapsed", "seen_version"];
       const [signatures, signatureDefaults, values] = await Promise.all([
         backend.listSignatures(),
         backend.signatureDefaults(),
@@ -500,6 +585,11 @@ export const useStore = create<State>((set, get) => {
       }
     },
 
+    closeMessage: () => {
+      detailRequest++;
+      set({ messageId: null, selected: [], detail: null, detailError: null, thread: [], draft: null });
+    },
+
     step: (direction) => {
       const order = visible();
       const at = order.findIndex((m) => m.id === get().messageId);
@@ -507,10 +597,10 @@ export const useStore = create<State>((set, get) => {
       if (next) void get().selectMessage(next.id);
     },
 
+    // The search box waits for a pause in typing before it calls this, so the search starts at once.
     setQuery: (query) => {
       const wasSearching = get().query.trim() !== "";
       set({ query });
-      clearTimeout(searchTimer);
       if (!query.trim()) {
         if (wasSearching) {
           set({ filters: noFilters, messageId: null, selected: [], detail: null, thread: [], items: [], pinned: [] });
@@ -518,7 +608,7 @@ export const useStore = create<State>((set, get) => {
         }
         return;
       }
-      searchTimer = setTimeout(() => void loadList(false), 150);
+      void loadList(false);
     },
 
     setFilters: (change) => {
@@ -612,7 +702,7 @@ export const useStore = create<State>((set, get) => {
         get().setDialog("add-account");
         return;
       }
-      set({ draft: { accountId, to: "", cc: "", bcc: "", subject: "", html: "", quote: "", inReplyTo: null, references: null, attachments: [], isReply: false, ...seed } });
+      set({ draft: { accountId, to: "", cc: "", bcc: "", subject: "", html: "", quote: "", inReplyTo: null, references: null, attachments: [], isReply: false, ...seed }, composeFocus: true });
     },
 
     openLink: (url) => {
@@ -682,6 +772,23 @@ export const useStore = create<State>((set, get) => {
       else get().compose({ ...base, ...threading, to: [sender, notMe(m.toAddresses)].filter(Boolean).join(", "), cc: notMe(m.ccAddresses), subject: prefixed("Re", m.subject) });
     },
 
+
+    openReply: (everyone = false) => set((s) => ({ replyRequest: { n: s.replyRequest.n + 1, everyone } })),
+
+    forward: () => {
+      const m = get().detail;
+      if (!m) return;
+      // The forwarded text is editable, and the original's attachments go along unless removed.
+      const items = m.attachments.map((a, index) => ({ index, name: a.name, size: a.size }));
+      get().compose({
+        accountId: m.accountId,
+        isReply: true,
+        html: `<p></p>${forwardedText(m)}`,
+        subject: prefixed("Fw", m.subject),
+        forwarded: items.length ? { messageId: m.id, items } : undefined,
+      });
+    },
+
     closeCompose: () => set({ draft: null }),
 
     saveDraft: async (draft) => {
@@ -698,7 +805,7 @@ export const useStore = create<State>((set, get) => {
 
     openDraft: (id) => {
       const draft = get().drafts.find((d) => d.id === id);
-      if (draft) set({ draft, messageId: null, selected: [], detail: null, detailError: null, thread: [] });
+      if (draft) set({ draft, composeFocus: false, messageId: null, selected: [], detail: null, detailError: null, thread: [] });
     },
 
     toggleFavorite: async (folder) => {
@@ -774,7 +881,10 @@ export const useStore = create<State>((set, get) => {
       // A signature picture travels inside the message, so it shows without "load images".
       const picture = signature && hasPicture(signature);
       const signed = signature && signatureHtml(signature, picture ? `cid:${SIGNATURE_CID}` : undefined);
-      const html = [draft.html, signed && `<br><div>${signed}</div>`, draft.quote && `<br>${draft.quote}`].filter(Boolean).join("");
+      // The signature closes the user's own text: above a quoted or forwarded message, not under it.
+      const tail = quotedTail(draft.html);
+      const own = draft.html.slice(0, draft.html.length - tail.length);
+      const html = [own, signed && `<br><div>${signed}</div>`, tail, draft.quote && `<br>${draft.quote}`].filter(Boolean).join("");
       const id = await backend.sendMessage({
         accountId: draft.accountId,
         to: draft.to,
@@ -811,6 +921,18 @@ export const useStore = create<State>((set, get) => {
 
     setDialog: (dialog, page) => set((s) => ({ dialog, settingsPage: page ?? s.settingsPage })),
 
+    editAccount: (editingAccount) => set({ editingAccount }),
+
+    retryAccount: async (id) => {
+      // Show that the attempt has started: a server that does not answer takes a while to say so.
+      set((s) => ({ progress: { ...s.progress, [id]: { accountId: id, phase: "folders", done: 0, total: 0, message: "" } } }));
+      try {
+        await backend.retryAccount(id);
+      } catch (e) {
+        get().showToast(errorText(e));
+      }
+    },
+
     showToast: (text, action, sendsAt) => {
       clearTimeout(toastTimer);
       toastId += 1;
@@ -823,6 +945,7 @@ export const useStore = create<State>((set, get) => {
       clearTimeout(toastTimer);
       set({ toast: null });
     },
+
 
     dismissWhatsNew: () => {
       const news = get().whatsNew;

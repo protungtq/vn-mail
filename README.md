@@ -16,8 +16,11 @@ It is built with **Rust** (the engine: sync, search, encryption) and **React**
 (the interface), which makes it small and fast: a 14 MB download that starts in
 about half a second.
 
-Gmail and any IMAP account, one inbox for all of them, search that reaches back
-years, and protection against trackers and phishing built in.
+Free and open source, for [Linux, Windows and macOS](https://openwren.app/download/).
+Gmail, Outlook and any IMAP account in one inbox, mail kept encrypted on your own
+computer, search that reaches back years, and protection against trackers and
+phishing built in. It is built with **Rust** and **React**: a 14 MB download that
+starts in about half a second.
 
 VN Mail is maintained by TungTQ. Bug reports, fixes and ideas are welcome
 in the [issues](https://github.com/protungtq/vn-mail/issues).
@@ -42,21 +45,30 @@ messages (Intel Core Ultra 7 155H laptop, Ubuntu 26.04):
 
 | | |
 | --- | --- |
-| Start the app until the inbox is on screen | **0.6 s** |
-| Open a folder | **0.1 ms** |
-| Open a message | **0.05 ms** |
-| Search for a word found in a few hundred messages | **30 ms** |
-| Search for a word found in most of the mailbox | 185 ms |
-| Sync from a local server | 2,750 headers and 540 message texts per second |
-| Processor use while idle in the tray | 0.2% of one core |
-| Memory with the inbox open | 288 MB, mostly the system web view |
-| Download | 14 MB |
+| **Write** | Type a few words, such as "yes, Thursday works", and get a full reply or a new mail. |
+| **Rewrite** | Select a sentence and say what to change. The change is shown in the mail before you keep it. |
+| **Summarise** | A long conversation becomes a few lines, with what is asked of you. |
 
-Folder and message times are the database work in the Rust engine; drawing
-them on screen comes on top. Start-up, memory and idle use were measured on a
-50,000-message mailbox.
+It is built to send as little as possible:
 
-Method, all numbers and how to rerun them: [docs/benchmarks.md](docs/benchmarks.md).
+- **Only when you ask**, and you can read the exact text before it goes.
+- **Personal details are masked** on your computer: names, addresses, phone and card numbers.
+- **Nothing is stored** by the service, and the model runs in the EU or the US, as you choose.
+- **Some mail is never sent:** sign-in codes, encrypted mail, and anything on your never-send list.
+
+The AI is optional and off until you switch it on. **OpenWren AI** costs $9 a month
+after 3 free days and needs no setup; it is also what pays for the app's upkeep.
+Or connect **a model server of your own**, such as Ollama, at no charge.
+More on [openwren.app/ai](https://openwren.app/ai/).
+
+## Why OpenWren
+
+- **Free.** The mail app has no price, no account with us and no ads. Only the optional AI service is paid.
+- **Open source.** Apache-2.0. Every line is public: read it, build it, fork it.
+- **Built because I could not find an email client for Linux that I liked.** I wanted
+  something modern, fast and private, so I wrote it.
+- **Private.** Mail is stored encrypted on your computer. Trackers are removed
+  and suspicious mail is flagged before you click.
 
 ## Install
 
@@ -150,6 +162,8 @@ If you ran `scripts/install-launcher.sh` from a source checkout, undo it with
 - **Gmail:** choose Google, then follow the three steps to create an app
   password in your Google account (it needs 2-step verification). Advanced:
   sign in with Google using your own OAuth client ID.
+- **Outlook, Hotmail, Live and Microsoft 365:** choose Outlook and sign in with
+  Microsoft in your browser. Microsoft accepts no password for mail.
 - **Any other account:** enter your address and password; the server names are
   guessed from the address and can be corrected.
 
@@ -158,6 +172,16 @@ Passwords are stored in the system keyring, never in VN Mail's files.
 ## Features
 
 <table>
+<tr>
+<td width="46%"><img src="docs/features/ai.webp" alt="A reply written from a short note, a sentence rewritten in place, and a conversation summed up"></td>
+<td>
+
+**Writes with you**
+
+"Write for me" turns a few words into a reply or a new mail. Select text to have it rewritten, and see the change before you keep it. "Summarise" puts a long conversation into a few lines. Optional, with OpenWren AI or a model of your own, and every request is listed with the exact text that was sent.
+
+</td>
+</tr>
 <tr>
 <td width="46%"><img src="docs/features/accounts.png" alt="The sidebar with All inboxes and three accounts"></td>
 <td>
@@ -240,6 +264,29 @@ A short welcome adds your first account and lets you pick the theme, text size a
 </tr>
 </table>
 
+## Fast
+
+Measured on this project's own benchmarks, on an encrypted mailbox of 200,000
+messages (Intel Core Ultra 7 155H laptop, Ubuntu 26.04):
+
+| | |
+| --- | --- |
+| Start the app until the inbox is on screen | **0.6 s** |
+| Open a folder | **0.1 ms** |
+| Open a message | **0.05 ms** |
+| Search for a word found in a few hundred messages | **30 ms** |
+| Search for a word found in most of the mailbox | 185 ms |
+| Sync from a local server | 2,750 headers and 540 message texts per second |
+| Processor use while idle in the tray | 0.2% of one core |
+| Memory with the inbox open | 288 MB, mostly the system web view |
+| Download | 14 MB |
+
+Folder and message times are the database work in the Rust engine; drawing
+them on screen comes on top. Start-up, memory and idle use were measured on a
+50,000-message mailbox.
+
+Method, all numbers and how to rerun them: [docs/benchmarks.md](docs/benchmarks.md).
+
 ## Privacy
 
 VN Mail has no server of its own that sees your mail. It talks to your mail
@@ -284,7 +331,7 @@ src-tauri/src/       engine (Rust)
   sync.rs imap.rs    keeping the local database in step with the server
   db.rs              all the SQL
   parse.rs           reading and cleaning mail
-  smtp.rs oauth.rs   sending, Google sign-in
+  smtp.rs oauth.rs   sending, Google and Microsoft sign-in
 stats/               the upstream usage counter (not used by this fork)
 website/             the upstream project's site (not used by this fork)
 ```
@@ -326,6 +373,10 @@ reporting a vulnerability privately.
   a certificate yet, so both systems warn on first start.
 - One-click "Sign in with Google" for everyone needs Google's approval of the
   app, which has not been requested yet. Until then Gmail uses an app password.
+- Outlook sign-in is new. A work or school account may answer "needs admin
+  approval": the organisation's administrator has to allow OpenWren once, or you
+  enter a client ID from your own organisation in Settings, Accounts. Some
+  organisations switch off sending over SMTP, which OpenWren uses.
 - Categories, pins and snoozes are stored on this computer, not on the server.
 - Server-side search understands plain ASCII words only.
 - HTML mail is always shown on a white background, also in the dark theme.

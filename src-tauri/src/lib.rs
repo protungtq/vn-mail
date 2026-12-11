@@ -6,6 +6,7 @@ pub mod drafts;
 pub mod error;
 pub mod imap;
 pub mod model;
+pub mod network;
 pub mod oauth;
 pub mod parse;
 pub mod rules;
@@ -15,7 +16,6 @@ pub mod smtp;
 pub mod stats;
 pub mod store;
 pub mod sync;
-pub mod translate;
 pub mod updates;
 
 use std::collections::HashMap;
@@ -31,7 +31,6 @@ use error::{Error, Result};
 use imap::Session;
 use model::*;
 use tauri_plugin_notification::NotificationExt;
-use translate::translate_text;
 
 const KEYRING_SERVICE: &str = "VN Mail";
 
@@ -128,8 +127,14 @@ fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
 const BODIES_PER_ROUND: u32 = 400;
 /// Sender checks re-read between two header syncs.
 const HEADER_INFO_PER_ROUND: u32 = 4000;
-const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Waits between attempts after syncs failed in a row; the last is repeated. A wrong password
+/// must not be tried thousands of times a day: mail servers count failed sign-ins. It never
+/// stops trying, so a computer that was offline gets its mail back without being asked.
+const RETRY_DELAYS: [Duration; 4] = [Duration::from_secs(30), Duration::from_secs(2 * 60), Duration::from_secs(10 * 60), Duration::from_secs(60 * 60)];
 const IDLE_FOR: Duration = Duration::from_secs(20 * 60);
+const POLL_EVERY: Duration = Duration::from_secs(120);
+/// How long after a network change failing to connect is expected, and not shown.
+const NETWORK_SETTLING: Duration = Duration::from_secs(30);
 
 pub struct AppState {
     db: Db,
@@ -141,6 +146,9 @@ pub struct AppState {
     interactive: tokio::sync::Mutex<HashMap<i64, Session>>,
     /// Wakes an account's background task out of its idle wait.
     wakers: Mutex<HashMap<i64, Arc<Notify>>>,
+    /// Ends an account's wait after a failed sync: the user asked for another attempt, or
+    /// corrected the account. Queued work, such as a saved draft, does not.
+    retries: Mutex<HashMap<i64, Arc<Notify>>>,
     /// Wakes the outbox worker when something is queued.
     outbox_wake: Notify,
     /// True once the tray icon exists, so the window may hide there instead of quitting.
@@ -152,8 +160,11 @@ pub struct AppState {
     taskbar_overlay: std::sync::atomic::AtomicIsize,
     /// A newer version, once the daily check has found one.
     update: Mutex<Option<updates::Available>>,
-    /// Google access tokens per account, with their expiry (Unix seconds).
+    /// OAuth access tokens per account, with their expiry (Unix seconds).
     tokens: Mutex<HashMap<i64, (String, i64)>>,
+    /// Held while a renewed sign-in token is saved, and while an account and its token are
+    /// deleted, so that a renewal cannot put back the token of an account removed meanwhile.
+    credentials: tokio::sync::Mutex<()>,
     /// Which message each shown new-mail notification opens: notification id → message id.
     notification_mail: Mutex<HashMap<i32, i64>>,
     /// Next notification id, so two notifications never share one.
@@ -175,6 +186,27 @@ async fn load_password(address: String) -> Result<String> {
     tokio::task::spawn_blocking(move || -> Result<String> { Ok(keyring::Entry::new(KEYRING_SERVICE, &address)?.get_password()?) })
         .await?
         .map_err(|e| Error(format!("Could not read the password from the system keyring: {}", e.0)))
+}
+
+async fn forget_password(address: String) {
+    let _ = tokio::task::spawn_blocking(move || keyring::Entry::new(KEYRING_SERVICE, &address).and_then(|e| e.delete_credential())).await;
+}
+
+/// True when the name Microsoft signed the user in with shows that the mailbox is not the
+/// one at the typed address. Microsoft reports the account's main name, never the alias that
+/// was typed, so the two differ honestly in one case: an account whose main name is an address
+/// from elsewhere (say Gmail), with its Outlook address as an alias. An account whose main
+/// name is itself an Outlook address has its mailbox there.
+fn other_mailbox(typed: &str, signed_in: &str) -> bool {
+    let domain = |address: &str| address.rsplit('@').next().unwrap_or("").to_lowercase();
+    let microsoft = |domain: &str| {
+        let labels: Vec<&str> = domain.split('.').collect();
+        let country = |l: &str| l.len() == 2 && l.bytes().all(|b| b.is_ascii_lowercase());
+        domain == "msn.com"
+            || matches!(labels.as_slice(), [name, rest @ ..] if ["outlook", "hotmail", "live"].contains(name)
+                && match rest { [one] => *one == "com" || country(one), [a, b] => ["com", "co"].contains(a) && country(b), _ => false })
+    };
+    !typed.eq_ignore_ascii_case(signed_in) && (microsoft(&domain(signed_in)) || !microsoft(&domain(typed)))
 }
 
 /// The key of the encrypted database, kept in the system keyring.
@@ -200,31 +232,66 @@ pub fn database_key(database: &std::path::Path) -> std::result::Result<String, S
     }
 }
 
-fn google_config(db: &Db) -> Result<oauth::Config> {
+/// A client ID built into official packages. Other builds have none, and the user enters their own.
+fn built_in(value: Option<&'static str>) -> Option<String> {
+    value.map(str::trim).filter(|v| !v.is_empty()).map(String::from)
+}
+
+/// What VN Mail signs in to a provider with: the client ID entered in Settings, or else the built-in one.
+fn oauth_config(db: &Db, provider: Provider) -> Result<oauth::Config> {
     let conn = db::lock(db);
-    let id = db::get_setting(&conn, "google_client_id")?.filter(|v| !v.trim().is_empty());
-    let secret = db::get_setting(&conn, "google_client_secret")?.unwrap_or_default();
-    match id {
-        Some(id) => Ok(oauth::Config::google(id.trim().to_string(), secret.trim().to_string())),
-        None => Err(Error("Enter your Google client ID in Settings, under Accounts, first.".into())),
+    let setting = |key: &str| -> Result<Option<String>> { Ok(db::get_setting(&conn, key)?.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())) };
+    match provider {
+        Provider::Google => {
+            let (id, secret) = match setting("google_client_id")? {
+                Some(id) => (id, setting("google_client_secret")?.unwrap_or_default()),
+                None => (
+                    built_in(option_env!("VNMAIL_GOOGLE_CLIENT_ID")).ok_or(Error("Enter your Google client ID in Settings, under Accounts, first.".into()))?,
+                    built_in(option_env!("VNMAIL_GOOGLE_CLIENT_SECRET")).unwrap_or_default(),
+                ),
+            };
+            Ok(oauth::Config::google(id, secret))
+        }
+        Provider::Microsoft => {
+            let id = setting("microsoft_client_id")?
+                .or_else(|| built_in(option_env!("VNMAIL_MICROSOFT_CLIENT_ID")))
+                .ok_or(Error("This copy of VN Mail has no Microsoft client ID. Enter one in Settings, under Accounts, first.".into()))?;
+            Ok(oauth::Config::microsoft(id))
+        }
     }
 }
 
+/// The providers whose browser sign-in can be used right now.
+#[tauri::command]
+fn sign_in_providers(state: State<'_, AppState>) -> Vec<Provider> {
+    [Provider::Google, Provider::Microsoft].into_iter().filter(|p| oauth_config(&state.db, *p).is_ok()).collect()
+}
+
 /// The account's address, settings and a secret that works right now:
-/// its password, or a fresh Google access token.
+/// its password, or a fresh access token.
 async fn account_secret(state: &AppState, account_id: i64) -> Result<(String, AccountSettings, Secret)> {
     let (address, settings) = db::account_settings(&db::lock(&state.db), account_id)?;
     let stored = load_password(address.clone()).await?;
-    if !settings.oauth {
+    let Some(provider) = settings.provider() else {
         return Ok((address, settings, Secret::Password(stored)));
-    }
+    };
     if let Some((token, expires)) = state.tokens.lock().unwrap().get(&account_id).cloned() {
         if expires > now() + 60 {
             return Ok((address, settings, Secret::OAuthToken(token)));
         }
     }
-    // For Google accounts the keyring holds the refresh token.
-    let tokens = oauth::refresh(&google_config(&state.db)?, &stored).await?;
+    // For these accounts the keyring holds the refresh token.
+    let tokens = oauth::refresh(&oauth_config(&state.db, provider)?, &stored).await?;
+    // Microsoft replaces the refresh token each time it is used. Keep the new one.
+    if let Some(next) = tokens.refresh_token.filter(|next| *next != stored) {
+        // The account may have been removed while the provider was answering. Its token
+        // must not come back into the keyring then: removal waits for this lock too.
+        let _saving = state.credentials.lock().await;
+        if db::account_settings(&db::lock(&state.db), account_id).is_err() {
+            return Err(Error("This account was removed.".into()));
+        }
+        save_password(address.clone(), next).await?;
+    }
     state.tokens.lock().unwrap().insert(account_id, (tokens.access_token.clone(), now() + tokens.expires_in));
     Ok((address, settings, Secret::OAuthToken(tokens.access_token)))
 }
@@ -303,15 +370,17 @@ async fn wait_for_news(mut session: Session, wake: &Notify, poll: Duration) -> R
     let mut handle = session.idle();
     handle.init().await?;
     {
-        let (wait, stop) = handle.wait_with_timeout(poll.min(IDLE_FOR));
-        tokio::select! { result = wait => { result?; }, _ = wake.notified() => {} }
+        let (wait, stop) = handle.wait_with_timeout(IDLE_FOR);
+        // Silence is normal in IDLE; a network change still ends the wait (network.rs).
+        tokio::select! { result = network::idling(wait) => { result?; }, _ = wake.notified() => {} }
         drop(stop);
     }
     Ok(handle.done().await?)
 }
 
-/// One connection's worth of syncing. Returns only on error.
-async fn sync_loop(app: &AppHandle, account_id: i64, wake: &Notify) -> Result<()> {
+/// One connection's worth of syncing. Returns only on error. A pass that reaches the end
+/// clears the count of failures, so the next one starts the waits again.
+async fn sync_loop(app: &AppHandle, account_id: i64, wake: &Notify, failures: &mut u32) -> Result<()> {
     let state = app.state::<AppState>();
     let notifier = UiNotifier(app.clone());
     let mut session = connect_account(&state, account_id).await?;
@@ -329,6 +398,7 @@ async fn sync_loop(app: &AppHandle, account_id: i64, wake: &Notify) -> Result<()
         let days: i64 = db::get_setting(&db::lock(&state.db), "body_days")?.and_then(|v| v.parse().ok()).unwrap_or(0);
         let not_older_than = if days > 0 { now() - days * 86_400 } else { 0 };
         let left = sync::sync_bodies(&state.db, &mut session, account_id, BODIES_PER_ROUND, not_older_than, &notifier).await?;
+        *failures = 0;
         if left > 0 || unread_headers > 0 {
             continue;
         }
@@ -337,18 +407,52 @@ async fn sync_loop(app: &AppHandle, account_id: i64, wake: &Notify) -> Result<()
     }
 }
 
+/// How long to wait after that many failed syncs in a row.
+fn retry_delay(failures: u32) -> Duration {
+    RETRY_DELAYS[(failures.saturating_sub(1) as usize).min(RETRY_DELAYS.len() - 1)]
+}
+
+/// Have an account try again now, even while it waits after a failed sync.
+fn retry_now(state: &AppState, account_id: i64) {
+    // Asked of an account that is working, this is kept and shortens the wait after its
+    // next failure: one early attempt, which does no harm.
+    if let Some(retry) = state.retries.lock().unwrap().get(&account_id) {
+        retry.notify_one();
+    }
+    wake_account(state, account_id);
+}
+
 fn spawn_account(app: AppHandle, account_id: i64) {
     let wake = Arc::new(Notify::new());
+    let retry = Arc::new(Notify::new());
     app.state::<AppState>().wakers.lock().unwrap().insert(account_id, wake.clone());
+    app.state::<AppState>().retries.lock().unwrap().insert(account_id, retry.clone());
     tauri::async_runtime::spawn(async move {
+        let mut failures = 0u32;
         loop {
             if !db::account_exists(&db::lock(&app.state::<AppState>().db), account_id).unwrap_or(false) {
                 return; // the account was removed
             }
-            if let Err(e) = sync_loop(&app, account_id, &wake).await {
-                let _ = app.emit("sync-progress", Progress { account_id, phase: "error".into(), done: 0, total: 0, message: e.0 });
+            let opened = network::generation();
+            if let Err(e) = sync_loop(&app, account_id, &wake, &mut failures).await {
+                // The network changed under this connection: connect again at once.
+                if network::generation() != opened {
+                    failures = 0;
+                    continue;
+                }
+                failures += 1;
+                // Right after a change the network may not be back yet. That is no news to show.
+                if !network::changed_within(NETWORK_SETTLING) {
+                    let _ = app.emit("sync-progress", Progress { account_id, phase: "error".into(), done: 0, total: 0, message: e.0 });
+                }
+                // Queued work wakes `wake`, not `retry`, so a saved draft does not shorten the wait.
+                // A network change does: the failures before it say nothing about the new one.
+                tokio::select! {
+                    _ = tokio::time::sleep(retry_delay(failures)) => {}
+                    _ = retry.notified() => failures = 0,
+                    _ = network::next_change() => failures = 0,
+                }
             }
-            tokio::select! { _ = tokio::time::sleep(RETRY_AFTER) => {}, _ = wake.notified() => {} }
         }
     });
 }
@@ -954,12 +1058,85 @@ async fn add_account(app: AppHandle, state: State<'_, AppState>, account: NewAcc
         smtp::check(smtp, &smtp::Secret::Password(account.password.clone())).await?;
     }
     save_password(address.clone(), account.password.clone()).await?;
-    let settings = AccountSettings { imap: Some(imap), smtp: account.smtp.clone(), oauth: false };
-    let kind = if settings.is_gmail() { "gmail" } else { "imap" };
+    let settings = AccountSettings { imap: Some(imap), smtp: account.smtp.clone(), ..Default::default() };
+    let kind = settings.stored_kind();
     let id = db::insert_account(&db::lock(&state.db), &address, account.display_name.trim(), kind, &settings)?;
     return_session(&state, id, session).await;
     spawn_account(app, id);
-    Ok(Account { id, address, display_name: account.display_name.trim().to_string(), kind: kind.into(), auth_server: None })
+    Ok(Account { id, address, display_name: account.display_name.trim().to_string(), kind: kind.into(), auth_server: None, oauth: false, imap: settings.imap, smtp: settings.smtp })
+}
+
+/// What an edit changes, worked out before anything is saved or asked of a server.
+#[derive(Debug)]
+struct AccountChange {
+    settings: AccountSettings,
+    /// The password that was typed; None keeps the saved one.
+    password: Option<String>,
+    /// True when the servers or a typed password must be tried before anything is saved.
+    verify: bool,
+}
+
+/// Work out what an edit changes. The address and the incoming server's name and login are
+/// the mailbox the local mail came from, so an edit keeps them: another one is another account.
+fn plan_account_change(saved: &AccountSettings, update: &AccountUpdate) -> Result<AccountChange> {
+    // A browser sign-in brings its own servers and token: only the name is ours to change.
+    if saved.provider().is_some() {
+        return Ok(AccountChange { settings: saved.clone(), password: None, verify: false });
+    }
+    let imap = update.imap.clone().ok_or(Error("Enter the incoming mail server.".into()))?;
+    let mailbox = |s: &ServerSettings| (s.host.trim().to_ascii_lowercase(), s.username.trim().to_ascii_lowercase());
+    if saved.imap.as_ref().map(mailbox) != Some(mailbox(&imap)) {
+        return Err(Error("The incoming server and its login cannot be changed. To use another, remove the account and add it again.".into()));
+    }
+    let settings = AccountSettings { imap: Some(imap), smtp: update.smtp.clone(), ..saved.clone() };
+    let password = (!update.password.is_empty()).then(|| update.password.clone());
+    Ok(AccountChange { verify: password.is_some() || settings != *saved, settings, password })
+}
+
+/// Change an account's name, password, ports or outgoing server, proving a changed sign-in
+/// first. Its address, mail, folders and place in the list stay.
+#[tauri::command]
+async fn update_account(app: AppHandle, state: State<'_, AppState>, id: i64, account: AccountUpdate) -> Result<Account> {
+    let (address, saved) = db::account_settings(&db::lock(&state.db), id)?;
+    let change = plan_account_change(&saved, &account)?;
+    // Only a changed sign-in asks the servers: a change of name alone never touches the keyring.
+    let mut session = None;
+    if change.verify {
+        let password = match &change.password {
+            Some(typed) => typed.clone(),
+            None => load_password(address.clone()).await?,
+        };
+        let imap = change.settings.imap.as_ref().ok_or(Error("This account has no IMAP server.".into()))?;
+        session = Some(imap::connect(imap, &password).await?);
+        if let Some(smtp) = &change.settings.smtp {
+            smtp::check(smtp, &smtp::Secret::Password(password)).await?;
+        }
+    }
+    {
+        // Removal waits for this lock too: a removed account's password must not come back.
+        let _saving = state.credentials.lock().await;
+        if !db::account_exists(&db::lock(&state.db), id)? {
+            return Err(Error("This account was removed.".into()));
+        }
+        if let Some(password) = change.password {
+            save_password(address, password).await?;
+        }
+        db::update_account(&db::lock(&state.db), id, account.display_name.trim(), change.settings.stored_kind(), &change.settings)?;
+    }
+    if let Some(session) = session {
+        // Connections opened earlier reach the same mailbox, so they stay. An account that was
+        // failing tries again now, with what was just proved.
+        return_session(&state, id, session).await;
+        retry_now(&state, id);
+    }
+    let _ = app.emit("mail-changed", id);
+    db::list_accounts(&db::lock(&state.db))?.into_iter().find(|a| a.id == id).ok_or(Error("This account was removed.".into()))
+}
+
+/// Try one account again now, after a failed sync.
+#[tauri::command]
+fn retry_account(state: State<'_, AppState>, id: i64) {
+    retry_now(&state, id);
 }
 
 /// Remove an account, its local mail and its saved password. Nothing changes on the server.
@@ -970,23 +1147,34 @@ async fn remove_account(app: AppHandle, state: State<'_, AppState>, id: i64) -> 
     state.interactive.lock().await.remove(&id);
     // A Google account's refresh token stays valid at Google until it is revoked. Ask
     // Google to cancel it before the keyring copy goes; a failure does not stop the removal.
-    if settings.oauth {
+    // Microsoft has no such request.
+    if let Some(provider) = settings.provider() {
         if let Ok(token) = load_password(address.clone()).await {
-            let _ = oauth::revoke(&token).await;
+            let _ = oauth::revoke(provider, &token).await;
         }
     }
     // A large mailbox takes a while to delete. It goes in steps on a thread of its own, so the
     // rest of the app keeps answering meanwhile.
     let db = state.db.clone();
+    let messages = db.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
-        while db::delete_account_messages(&db::lock(&db), id, 2000)? > 0 {}
-        db::delete_account(&db::lock(&db), id)
+        while db::delete_account_messages(&db::lock(&messages), id, 2000)? > 0 {}
+        Ok(())
     })
     .await??;
-    if let Some(wake) = state.wakers.lock().unwrap().remove(&id) {
-        wake.notify_one(); // its background task notices the account is gone and stops
+    // The account and its token go together, with no token renewal in between.
+    {
+        let _removing = state.credentials.lock().await;
+        db::delete_account(&db::lock(&db), id)?;
+        state.tokens.lock().unwrap().remove(&id);
+        forget_password(address).await;
     }
-    let _ = tokio::task::spawn_blocking(move || keyring::Entry::new(KEYRING_SERVICE, &address).and_then(|e| e.delete_credential())).await;
+    // Its background task notices the account is gone and stops, even from a wait after a failure.
+    for wakes in [&state.wakers, &state.retries] {
+        if let Some(wake) = wakes.lock().unwrap().remove(&id) {
+            wake.notify_one();
+        }
+    }
     let _ = app.emit("mail-changed", id);
     Ok(())
 }
@@ -1098,8 +1286,8 @@ async fn deliver(state: &AppState, item: &db::Queued) -> Result<Option<String>> 
         }
     }
     let sent = db::folder_by_role(&db::lock(&state.db), item.account_id, "sent")?;
-    // Gmail files its own copy of sent mail; adding one would duplicate it.
-    if let (Some((_, path)), true) = (sent, settings.imap.is_some() && !settings.is_gmail()) {
+    // Gmail and Outlook file their own copy of sent mail; adding one would duplicate it.
+    if let (Some((_, path)), true) = (sent, settings.imap.is_some() && !settings.files_sent_mail()) {
         if let Err(e) = save_sent_copy(state, item.account_id, &path, &item.raw).await {
             return Ok(Some(e.0));
         }
@@ -1168,7 +1356,7 @@ fn save_signature(state: State<'_, AppState>, signature: Signature) -> Result<i6
     if signature.name.trim().is_empty() {
         return Err(Error("Give the signature a name.".into()));
     }
-    let layout = if ["left", "above"].contains(&signature.layout.as_str()) && !signature.image.is_empty() { signature.layout.clone() } else { "text".into() };
+    let layout = if ["left", "above", "below"].contains(&signature.layout.as_str()) && !signature.image.is_empty() { signature.layout.clone() } else { "text".into() };
     if !signature.image.is_empty() {
         decode_image(&signature.image)?;
         if signature.image.len() > 400_000 {
@@ -1202,6 +1390,10 @@ fn suggest_contacts(state: State<'_, AppState>, typed: String) -> Result<Vec<Con
 /// Wake every account's background task so it syncs now.
 #[tauri::command]
 fn sync_now(state: State<'_, AppState>) {
+    // A failing account tries at once instead of finishing its wait.
+    for retry in state.retries.lock().unwrap().values() {
+        retry.notify_one();
+    }
     for wake in state.wakers.lock().unwrap().values() {
         wake.notify_one();
     }
@@ -1490,38 +1682,67 @@ fn update_badge(app: AppHandle) {
 
 // ---------- Google sign-in ----------
 
-/// Sign in to Gmail in the system browser and add the account.
+// ---------- browser sign-in ----------
+
+/// Sign in to Gmail or Outlook in the system browser and add the account.
 #[tauri::command]
-async fn google_sign_in(app: AppHandle, state: State<'_, AppState>, address: String, display_name: String) -> Result<Account> {
+async fn oauth_sign_in(app: AppHandle, state: State<'_, AppState>, provider: Provider, address: String, display_name: String) -> Result<Account> {
     use tauri_plugin_opener::OpenerExt;
     let address = address.trim().to_lowercase();
     if !address.contains('@') {
-        return Err(Error("Enter your full Gmail address.".into()));
+        return Err(Error("Enter your full email address.".into()));
     }
     if db::list_accounts(&db::lock(&state.db))?.iter().any(|a| a.address == address) {
         return Err(Error("That account is already added.".into()));
     }
-    let config = google_config(&state.db)?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let redirect = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let config = oauth_config(&state.db, provider)?;
+    let loopback = oauth::Loopback::bind(&config).await?;
+    let redirect = loopback.redirect_uri.clone();
     let verifier = oauth::random_token()?;
     let csrf = oauth::random_token()?;
     let url = oauth::authorize_url(&config, &redirect, &oauth::challenge_for(&verifier), &csrf, &address)?;
     app.opener().open_url(url, None::<&str>).map_err(|e| Error(format!("Could not open the browser: {e}")))?;
-    let code = oauth::wait_for_code(listener, &csrf, Duration::from_secs(300)).await?;
+    let code = oauth::wait_for_code(loopback, &csrf, Duration::from_secs(300)).await?;
     let tokens = oauth::exchange_code(&config, &code, &verifier, &redirect).await?;
-    let refresh = tokens.refresh_token.ok_or(Error("Google did not return a refresh token. Remove VN Mail under \"Third-party access\" in your Google account and try again.".into()))?;
+    let refresh = tokens.refresh_token.clone().ok_or(Error(match provider {
+        Provider::Google => "Google did not return a refresh token. Remove VN Mail under \"Third-party access\" in your Google account and try again.".into(),
+        Provider::Microsoft => "Microsoft did not return a refresh token. Try again.".into(),
+    }))?;
 
-    let server = |host: &str, port: u16| ServerSettings { host: host.into(), port, security: Security::Tls, username: address.clone() };
-    let imap = server("imap.gmail.com", 993);
-    let session = imap::connect_with(&imap, &Secret::OAuthToken(tokens.access_token.clone())).await?;
-    save_password(address.clone(), refresh).await?;
-    let settings = AccountSettings { imap: Some(imap), smtp: Some(server("smtp.gmail.com", 465)), oauth: true };
-    let id = db::insert_account(&db::lock(&state.db), &address, display_name.trim(), "gmail", &settings)?;
+    // Microsoft's mail server knows the mailbox by the account's main name, which is not the
+    // typed address when that is an alias.
+    let user = match provider {
+        Provider::Microsoft => tokens.signed_in_as().unwrap_or_else(|| address.clone()),
+        Provider::Google => address.clone(),
+    };
+    // Picking another account in the browser would put that account's mail under the typed address.
+    if other_mailbox(&address, &user) {
+        return Err(Error(format!("You signed in to Microsoft as {user}, not as {address}. Nothing was added. Add the account again with {user} as its address, or choose {address} in the browser.")));
+    }
+    let server = |host: &str, port: u16, security: Security| ServerSettings { host: host.into(), port, security, username: user.clone() };
+    let (imap, smtp) = match provider {
+        Provider::Google => (server("imap.gmail.com", 993, Security::Tls), server("smtp.gmail.com", 465, Security::Tls)),
+        Provider::Microsoft => (server("outlook.office365.com", 993, Security::Tls), server("smtp.office365.com", 587, Security::Starttls)),
+    };
+    let session = imap::connect_with(&imap, &Secret::OAuthToken(tokens.access_token.clone())).await.map_err(|e| match provider {
+        Provider::Microsoft if e.0.contains("not connected") => Error(format!(
+            "Microsoft signed you in as {user}, but its mail server would not open a mailbox for that name. The account may have no Outlook mailbox, or IMAP may be switched off in Outlook's settings. ({})",
+            e.0
+        )),
+        _ => e,
+    })?;
+    let settings = AccountSettings { imap: Some(imap), smtp: Some(smtp), oauth: true, provider: Some(provider) };
+    let kind = settings.kind();
+    // Save the account before its token: a token in the keyring without an account would stay there unseen.
+    let id = db::insert_account(&db::lock(&state.db), &address, display_name.trim(), settings.stored_kind(), &settings)?;
+    if let Err(e) = save_password(address.clone(), refresh).await {
+        let _ = db::delete_account(&db::lock(&state.db), id);
+        return Err(e);
+    }
     state.tokens.lock().unwrap().insert(id, (tokens.access_token, now() + tokens.expires_in));
     return_session(&state, id, session).await;
     spawn_account(app, id);
-    Ok(Account { id, address, display_name: display_name.trim().to_string(), kind: "gmail".into(), auth_server: None })
+    Ok(Account { id, address, display_name: display_name.trim().to_string(), kind: kind.into(), auth_server: None, oauth: true, imap: settings.imap, smtp: settings.smtp })
 }
 
 // ---------- settings, rules, files ----------
@@ -1591,13 +1812,48 @@ async fn fetch_raw(state: &AppState, id: i64) -> Result<Vec<u8>> {
     raw.ok_or(Error("This message is no longer on the server.".into()))
 }
 
+/// On Linux the file dialogs go through the XDG desktop portal, with zenity as the dialog
+/// library's fallback. With neither, a dialog would silently not open: say what is missing.
+fn check_file_dialog() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if !portal_file_chooser() && !zenity_installed() {
+        return Err(Error(
+            "No file dialog is available. Install xdg-desktop-portal and a portal for your desktop, such as xdg-desktop-portal-gtk, then try again.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the desktop portal offers a file chooser. Asking starts the portal if it is not running.
+#[cfg(target_os = "linux")]
+fn portal_file_chooser() -> bool {
+    let Ok(bus) = zbus::blocking::Connection::session() else { return false };
+    bus.call_method(
+        Some("org.freedesktop.portal.Desktop"),
+        "/org/freedesktop/portal/desktop",
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.freedesktop.portal.FileChooser", "version"),
+    )
+    .is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn zenity_installed() -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("zenity").is_file()))
+}
+
 /// Ask the user where to save a file. The dialog is shown by the engine, so the
 /// interface can never name a path on its own.
 async fn ask_save_path(app: &AppHandle, suggested: &str) -> Result<Option<std::path::PathBuf>> {
     use tauri_plugin_dialog::DialogExt;
     let name = std::path::Path::new(suggested).file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
     let app = app.clone();
-    let chosen = tokio::task::spawn_blocking(move || app.dialog().file().set_file_name(name).blocking_save_file()).await?;
+    let chosen = tokio::task::spawn_blocking(move || -> Result<_> {
+        check_file_dialog()?;
+        Ok(app.dialog().file().set_file_name(name).blocking_save_file())
+    })
+    .await??;
     Ok(chosen.and_then(|path| path.into_path().ok()))
 }
 
@@ -1619,7 +1875,12 @@ fn open_picked_file(app: AppHandle, state: State<'_, AppState>, path: String) ->
 #[tauri::command]
 async fn pick_attachments(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<String>> {
     use tauri_plugin_dialog::DialogExt;
-    let picked = tokio::task::spawn_blocking(move || app.dialog().file().blocking_pick_files()).await?.unwrap_or_default();
+    let picked = tokio::task::spawn_blocking(move || -> Result<_> {
+        check_file_dialog()?;
+        Ok(app.dialog().file().blocking_pick_files())
+    })
+    .await??
+    .unwrap_or_default();
     let paths: Vec<String> = picked.into_iter().filter_map(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned()).collect();
     let conn = db::lock(&state.db);
     for path in &paths {
@@ -1869,8 +2130,23 @@ async fn open_attachment(app: AppHandle, state: State<'_, AppState>, id: i64, in
 
 #[cfg(test)]
 mod tests {
-    use super::{is_public, parse_desktop_font, unsubscribe_mail, web_link, OPENABLE};
-    use crate::model::{AccountSettings, Security, ServerSettings};
+    use super::{is_public, parse_desktop_font, plan_account_change, retry_delay, unsubscribe_mail, web_link, OPENABLE};
+    use crate::model::{AccountSettings, AccountUpdate, Provider, Security, ServerSettings};
+    use std::time::Duration;
+
+    #[test]
+    fn signing_in_to_another_microsoft_account_is_noticed() {
+        use super::other_mailbox;
+        assert!(!other_mailbox("katy@outlook.com", "Katy@Outlook.com"));
+        // The account's main name is a Gmail address; the Outlook address is its alias.
+        assert!(!other_mailbox("katy@outlook.com", "katy.k@gmail.com"));
+        assert!(!other_mailbox("katy@hotmail.co.uk", "katy@example.org"));
+        assert!(other_mailbox("katy@outlook.com", "tom@outlook.com"));
+        assert!(other_mailbox("katy@outlook.com", "tom@hotmail.co.uk"));
+        assert!(other_mailbox("katy@example.org", "tom@example.org"));
+        assert!(other_mailbox("katy@example.org", "tom@gmail.com"));
+        assert!(other_mailbox("katy@outlook.evil.example", "tom@gmail.com"));
+    }
 
     #[test]
     fn only_web_links_go_to_the_browser() {
@@ -1910,6 +2186,77 @@ mod tests {
         assert!(OPENABLE.contains(&"pdf") && OPENABLE.contains(&"docx") && OPENABLE.contains(&"png"));
     }
 
+    /// An account as the database holds it, for the tests that plan an edit.
+    fn saved_account() -> AccountSettings {
+        let server = |host: &str, port: u16| ServerSettings { host: host.into(), port, security: Security::Tls, username: "ann@example.test".into() };
+        AccountSettings { imap: Some(server("imap.example.test", 993)), smtp: Some(server("smtp.example.test", 465)), ..Default::default() }
+    }
+
+    /// A password the user typed. Any value will do: nothing here reaches a server.
+    const TYPED: &str = "not-the-saved-one";
+
+    /// The form sends an account back as it was given it, with the parts the user changed.
+    fn unchanged() -> AccountUpdate {
+        let saved = saved_account();
+        AccountUpdate { display_name: "Ann".into(), password: String::new(), imap: saved.imap, smtp: saved.smtp }
+    }
+
+    #[test]
+    fn a_new_name_alone_is_saved_without_asking_the_servers() {
+        let change = plan_account_change(&saved_account(), &AccountUpdate { display_name: "Ann B".into(), ..unchanged() }).unwrap();
+        assert!(!change.verify, "nothing that affects the sign-in changed");
+        assert!(change.password.is_none(), "the saved password is kept when none was typed");
+        assert_eq!(change.settings, saved_account());
+    }
+
+    #[test]
+    fn a_new_password_port_or_outgoing_server_is_tried_before_it_is_saved() {
+        let saved = saved_account();
+        let typed = AccountUpdate { password: TYPED.into(), ..unchanged() };
+        let change = plan_account_change(&saved, &typed).unwrap();
+        assert!(change.verify && change.password.as_deref() == Some(TYPED));
+        let other_port = AccountUpdate { imap: Some(ServerSettings { port: 143, security: Security::Starttls, ..saved.imap.clone().unwrap() }), ..unchanged() };
+        let change = plan_account_change(&saved, &other_port).unwrap();
+        assert!(change.verify && change.settings.imap.unwrap().port == 143);
+        let other_smtp = AccountUpdate { smtp: Some(ServerSettings { host: "mail.example.test".into(), ..saved.smtp.clone().unwrap() }), ..unchanged() };
+        assert!(plan_account_change(&saved, &other_smtp).unwrap().verify);
+        // An account can stop sending: no outgoing server is a change too.
+        assert!(plan_account_change(&saved, &AccountUpdate { smtp: None, ..unchanged() }).unwrap().verify);
+    }
+
+    #[test]
+    fn an_edit_keeps_the_mailbox() {
+        let saved = saved_account();
+        // The mail kept here came from this server and login: another is another account.
+        let moved = AccountUpdate { imap: Some(ServerSettings { host: "imap.elsewhere.test".into(), ..saved.imap.clone().unwrap() }), ..unchanged() };
+        assert!(plan_account_change(&saved, &moved).is_err());
+        let other_login = AccountUpdate { imap: Some(ServerSettings { username: "bob".into(), ..saved.imap.clone().unwrap() }), ..unchanged() };
+        assert!(plan_account_change(&saved, &other_login).is_err());
+        assert!(plan_account_change(&saved, &AccountUpdate { imap: None, ..unchanged() }).is_err());
+        // The same server in another spelling is the same server.
+        let respelt = AccountUpdate { imap: Some(ServerSettings { host: "IMAP.Example.Test".into(), ..saved.imap.clone().unwrap() }), ..unchanged() };
+        assert!(plan_account_change(&saved, &respelt).is_ok());
+    }
+
+    #[test]
+    fn a_browser_sign_in_changes_only_its_name() {
+        let server = ServerSettings { host: "outlook.office365.com".into(), port: 993, security: Security::Tls, username: "ann@outlook.com".into() };
+        let saved = AccountSettings { imap: Some(server), oauth: true, provider: Some(Provider::Microsoft), ..Default::default() };
+        // Whatever the form sends, the servers and the token stay the provider's.
+        let change = plan_account_change(&saved, &AccountUpdate { display_name: "Ann B".into(), password: TYPED.into(), imap: None, smtp: None }).unwrap();
+        assert!(!change.verify && change.password.is_none());
+        assert_eq!(change.settings, saved);
+    }
+
+    #[test]
+    fn failed_syncs_wait_longer_each_time() {
+        assert_eq!(retry_delay(1), Duration::from_secs(30));
+        assert_eq!(retry_delay(2), Duration::from_secs(2 * 60));
+        assert_eq!(retry_delay(3), Duration::from_secs(10 * 60));
+        assert_eq!(retry_delay(4), Duration::from_secs(60 * 60));
+        assert_eq!(retry_delay(9), Duration::from_secs(60 * 60), "the longest wait is repeated");
+    }
+
     #[test]
     fn unencrypted_connections_go_only_to_this_computer() {
         let on = |host: &str, security: Security| ServerSettings { host: host.into(), port: 143, security, username: "a".into() };
@@ -1921,6 +2268,15 @@ mod tests {
         }
         assert!(on("imap.example.com", Security::Tls).check_security().is_ok());
         assert!(on("imap.example.com", Security::Starttls).check_security().is_ok());
+    }
+
+    #[test]
+    fn local_certificate_errors_point_to_none() {
+        let on = |host: &str| ServerSettings { host: host.into(), port: 1143, security: Security::Starttls, username: "a".into() };
+        let bad = || "invalid peer certificate: UnknownIssuer".to_string();
+        assert!(on("127.0.0.1").explain_certificate_error(bad()).0.contains("None (not secure)"));
+        assert!(!on("imap.example.com").explain_certificate_error(bad()).0.contains("None (not secure)"));
+        assert_eq!(on("127.0.0.1").explain_certificate_error("connection refused".into()).0, "connection refused");
     }
 
     #[test]
@@ -1950,6 +2306,19 @@ mod tests {
         assert!(!on("imap.fastmail.com").is_gmail());
         assert!(!on("imap.gmail.com.evil.example").is_gmail());
         assert!(AccountSettings { oauth: true, ..on("imap.example.org") }.is_gmail(), "Google sign-in");
+        // An account saved before Microsoft sign-in existed has no provider and is Google's.
+        let old: AccountSettings = serde_json::from_str(r#"{"oauth":true}"#).unwrap();
+        assert_eq!(old.provider(), Some(Provider::Google));
+        assert!(old.is_gmail() && old.files_sent_mail());
+    }
+
+    #[test]
+    fn an_outlook_account_is_not_taken_for_gmail() {
+        let outlook = AccountSettings { oauth: true, provider: Some(Provider::Microsoft), ..Default::default() };
+        assert_eq!(serde_json::from_str::<AccountSettings>(&serde_json::to_string(&outlook).unwrap()).unwrap().provider(), Some(Provider::Microsoft));
+        assert!(!outlook.is_gmail(), "its mail is not confirmed by Google's server");
+        assert!(outlook.files_sent_mail(), "Microsoft files the sent copy itself");
+        assert_eq!(AccountSettings::default().provider(), None, "a password account");
     }
 
     #[test]
@@ -2019,12 +2388,14 @@ pub fn run() {
                 data_dir: dir,
                 interactive: Default::default(),
                 wakers: Default::default(),
+                retries: Default::default(),
                 outbox_wake: Notify::new(),
                 tray: Default::default(),
                 badge: Default::default(),
                 taskbar_overlay: Default::default(),
                 update: Default::default(),
                 tokens: Default::default(),
+                credentials: Default::default(),
                 notification_mail: Default::default(),
                 notification_next_id: std::sync::atomic::AtomicI32::new(1),
             });
@@ -2062,6 +2433,14 @@ pub fn run() {
                 show_window(app.handle());
             }
             tauri::async_runtime::spawn(outbox_worker(app.handle().clone()));
+            // After sleep or a network change, connections opened before fail and are made again.
+            network::watch();
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(network::settle(move || {
+                let handle = handle.clone();
+                // The spare connections would fail on their next use; open fresh ones then.
+                tauri::async_runtime::spawn(async move { handle.state::<AppState>().interactive.lock().await.clear() });
+            }));
             for account in accounts {
                 spawn_account(app.handle().clone(), account.id);
             }
@@ -2101,6 +2480,8 @@ pub fn run() {
             get_message,
             set_flags,
             add_account,
+            update_account,
+            retry_account,
             remove_account,
             reorder_accounts,
             sync_now,
@@ -2121,7 +2502,8 @@ pub fn run() {
             set_categories,
             snooze,
             search_server,
-            google_sign_in,
+            oauth_sign_in,
+            sign_in_providers,
             get_setting,
             set_setting,
             list_rules,
@@ -2143,7 +2525,6 @@ pub fn run() {
             open_attachment,
             save_message,
             update_badge,
-            translate_text,
         ])
         .build(tauri::generate_context!())
         .expect("error while starting VN Mail")

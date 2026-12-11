@@ -214,7 +214,7 @@ Passwords and OAuth tokens are stored only in the system keyring, keyed by accou
 - Desktop notifications, tray icon, unread badge on the taskbar, start minimised
 - Keyboard shortcuts that follow Outlook's, so habits carry over
 - Import and export `.eml` and `.mbox`
-- Settings pages: Accounts, Signatures, Sync and storage, Layout, Appearance, Rules, Notifications, Shortcuts
+- Settings pages: Accounts, Signatures, Mail, Sync and storage, Layout, Appearance, Rules, Notifications, Startup and tray, Shortcuts
 
 ### Out of scope for v1
 Calendar, contacts and to-do modules; Exchange / Microsoft 365 native protocols; PGP and S/MIME; mobile; AI drafting.
@@ -241,7 +241,7 @@ The static mockup in [design/mockup.html](design/mockup.html) is the reference f
 
 - There is no ribbon and no Home / View / Help tabs. "New mail" sits at the top of the folder pane; actions on a message sit in a row at the top of the reading pane, and also appear on hover and in the right-click menu in the list. View options live in Settings → Layout.
 - When several messages are selected, the reading pane shows the count and the same action row.
-- Minimum window size 900 × 600. Below 1100 px wide the folder pane collapses to a toggle.
+- Minimum window size 480 × 600. Below 900 px wide the folder pane collapses to a toggle; below 640 px the list and the open message take turns.
 - The list and the reading pane are white rounded cards on a light grey canvas.
 
 ### 6.2 Design tokens
@@ -295,6 +295,7 @@ The static mockup in [design/mockup.html](design/mockup.html) is the reference f
 | Move to folder | Ctrl+Shift+V |
 | Next / previous message | Down / Up |
 | Undo | Ctrl+Z |
+| Check for new mail | F9 (or F5) |
 
 ## 7. Milestones
 
@@ -379,7 +380,7 @@ Last updated 25 November 2026. Version 0.1.17. "Tested" means covered by automat
 - **Signatures:** optional picture, left of or above the text, sent inside the message.
 - **Launcher:** `scripts/install-launcher.sh` adds the app and its icon to the applications menu.
 - **Signed in-app updater:** the Release workflow signs the updatable packages and `latest.json` with minisign; the app offers new versions in-app and installs them after checking the signature (since 0.1.15).
-- **Translation:** mail translated in 16 languages, via Google Translate only. The anonymous MyMemory fallback was removed for privacy.
+- **Account editing:** the pencil beside an account in Settings opens a form with its name, password, ports and outgoing server. The address and the incoming server are the mailbox itself and stay; a browser sign-in changes only its name.
 - **Five colour themes** under Appearance (default soft blue).
 - **Unread badge on the taskbar:** the unread count, Discord-style (1–9 as a number, 10 or more as 9+).
 - **Signature pictures with stored sizes:** the picture's size is stored in the backend, so a signature picture keeps its size in sent mail.
@@ -387,4 +388,4 @@ Last updated 25 November 2026. Version 0.1.17. "Tested" means covered by automat
 
 ### Not built
 
-Quick steps, import of .eml / .mbox, mbox export, account editing after creation (remove and add again), folder create / rename / delete, STARTTLS and TLS tested against a real provider.
+Quick steps, import of .eml / .mbox, mbox export, folder create / rename / delete, STARTTLS and TLS tested against a real provider.

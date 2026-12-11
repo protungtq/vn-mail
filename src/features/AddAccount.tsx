@@ -1,12 +1,13 @@
 import { IconX } from "@tabler/icons-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { backend, errorText } from "../backend";
 import { Button, Chip, IconButton, fieldBox, fieldCaption } from "../components/ui";
+import { isMicrosoftAddress, isOnThisComputer, isProtonAddress, protonBridge } from "../lib/servers";
 import { useT } from "../lib/useT";
 import { useStore } from "../store";
-import type { Security, ServerSettings } from "../types";
+import type { Provider, Security, ServerSettings } from "../types";
 
-type Kind = "imap" | "google";
+type Kind = "imap" | "google" | "microsoft" | "proton";
 
 const ports: Record<"imap" | "smtp", Record<Security, number>> = {
   imap: { tls: 993, starttls: 143, none: 143 },
@@ -19,7 +20,7 @@ export function guessHost(address: string, prefix = "imap"): string {
   return domain ? `${prefix}.${domain.toLowerCase()}` : "";
 }
 
-interface Server {
+export interface Server {
   host: string;
   port: string;
   security: Security;
@@ -27,7 +28,35 @@ interface Server {
   edited: boolean;
 }
 
-function ServerRow({ id, title, optional, protocol, value, onChange }: { id: string; title: string; optional?: boolean; protocol: "imap" | "smtp"; value: Server; onChange: (s: Server) => void }) {
+/** Proton Mail Bridge's servers, marked as typed so the address does not replace them. */
+const bridgeServer = (protocol: "imap" | "smtp"): Server => ({ ...protonBridge[protocol], port: String(protonBridge[protocol].port), edited: true });
+
+/** The servers guessed from the address, as for a new IMAP account. */
+const guessedServer = (protocol: "imap" | "smtp", address: string): Server => ({ host: guessHost(address, protocol), port: String(ports[protocol].tls), security: "tls", edited: false });
+
+interface Servers {
+  incoming: Server;
+  outgoing: Server;
+}
+
+/** One server's name, port and encryption. `lockHost` shows the name without letting it change. */
+export function ServerRow({
+  id,
+  title,
+  optional,
+  lockHost,
+  protocol,
+  value,
+  onChange,
+}: {
+  id: string;
+  title: string;
+  optional?: boolean;
+  lockHost?: boolean;
+  protocol: "imap" | "smtp";
+  value: Server;
+  onChange: (s: Server) => void;
+}) {
   const t = useT();
   return (
     <>
@@ -36,7 +65,7 @@ function ServerRow({ id, title, optional, protocol, value, onChange }: { id: str
         {optional && <span className="text-ink3"> {t("account.optionalSend")}</span>}
       </label>
       <div className="grid grid-cols-[1fr_80px_150px] gap-2">
-        <input id={id} value={value.host} placeholder={`${protocol}.company.com`} className={fieldBox} autoComplete="off" onChange={(e) => onChange({ ...value, host: e.target.value, edited: true })} />
+        <input id={id} value={value.host} placeholder={`${protocol}.company.com`} disabled={lockHost} className={fieldBox + (lockHost ? " bg-canvas text-ink2" : "")} autoComplete="off" onChange={(e) => onChange({ ...value, host: e.target.value, edited: true })} />
         <input aria-label={t("account.portLabel", { title })} inputMode="numeric" value={value.port} onChange={(e) => onChange({ ...value, port: e.target.value })} className={fieldBox} />
         <select
           aria-label={t("account.encryptionLabel", { title })}
@@ -58,17 +87,17 @@ function ServerRow({ id, title, optional, protocol, value, onChange }: { id: str
   );
 }
 
-function toSettings(server: Server, username: string): ServerSettings {
+export function toSettings(server: Server, username: string): ServerSettings {
   return { host: server.host.trim(), port: Number(server.port), security: server.security, username };
 }
 
-const validPort = (s: Server) => Number.isInteger(Number(s.port)) && Number(s.port) >= 1 && Number(s.port) <= 65535;
+export const validPort = (s: Server) => Number.isInteger(Number(s.port)) && Number(s.port) >= 1 && Number(s.port) <= 65535;
 
 /**
  * What was typed, kept while VN Mail runs so that closing the dialog after a
  * failed attempt does not lose it. Kept in memory only, and forgotten once the account is added.
  */
-let remembered: { kind: Kind; address: string; name: string; password: string; incoming: Server; outgoing: Server } | null = null;
+let remembered: { kind: Kind; address: string; name: string; password: string; mail: Servers; bridge: Servers } | null = null;
 
 let preferred: Kind | null = null;
 
@@ -77,12 +106,18 @@ export function preferAccountKind(kind: Kind) {
   preferred = kind;
 }
 
-/** Add a Google or IMAP account. */
+/** Add a Google, Outlook or IMAP account. */
 export function AddAccount() {
   const t = useT();
   const setDialog = useStore((s) => s.setDialog);
   const refresh = useStore((s) => s.refresh);
-  const hasGoogleClient = useStore((s) => (s.settings.google_client_id ?? "").trim() !== "");
+  // Browser sign-in needs a client ID: built into official packages, or the user's own from Settings.
+  const [providers, setProviders] = useState<Provider[]>([]);
+  useEffect(() => {
+    void backend.signInProviders().then(setProviders, () => {});
+  }, []);
+  const hasGoogleClient = providers.includes("google");
+  const hasMicrosoftClient = providers.includes("microsoft");
   const [kind, setKind] = useState<Kind>(() => {
     const start = preferred ?? remembered?.kind ?? "imap";
     preferred = null;
@@ -91,14 +126,22 @@ export function AddAccount() {
   const [address, setAddress] = useState(remembered?.address ?? "");
   const [name, setName] = useState(remembered?.name ?? "");
   const [password, setPassword] = useState(remembered?.password ?? "");
-  const [incoming, setIncoming] = useState<Server>(remembered?.incoming ?? { host: "", port: "993", security: "tls", edited: false });
-  const [outgoing, setOutgoing] = useState<Server>(remembered?.outgoing ?? { host: "", port: "465", security: "tls", edited: false });
-  remembered = { kind, address, name, password, incoming, outgoing };
+  // The IMAP and Proton Mail tabs each keep their own servers, so visiting one never changes the other.
+  const [mail, setMail] = useState<Servers>(() => remembered?.mail ?? { incoming: guessedServer("imap", ""), outgoing: guessedServer("smtp", "") });
+  const [bridge, setBridge] = useState<Servers>(() => remembered?.bridge ?? { incoming: bridgeServer("imap"), outgoing: bridgeServer("smtp") });
+  const { incoming, outgoing } = kind === "proton" ? bridge : mail;
+  const setServers = kind === "proton" ? setBridge : setMail;
+  const setIncoming = (incoming: Server) => setServers((s) => ({ ...s, incoming }));
+  const setOutgoing = (outgoing: Server) => setServers((s) => ({ ...s, outgoing }));
+  remembered = { kind, address, name, password, mail, bridge };
   // Gmail has two ways in. An app password works for everyone; Google sign-in needs the user's own client ID.
   const [googleWay, setGoogleWay] = useState<"password" | "oauth">("password");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const oauth = kind === "google" && googleWay === "oauth";
+  // Outlook has one way in: Microsoft accepts no password for mail.
+  const oauth = kind === "microsoft" || (kind === "google" && googleWay === "oauth");
+  // Gmail and Outlook have their own instructions in place of the password and server fields.
+  const guided = kind === "google" || kind === "microsoft";
 
   const close = () => setDialog(null);
 
@@ -109,8 +152,9 @@ export function AddAccount() {
 
   function changeAddress(value: string) {
     setAddress(value);
-    if (!incoming.edited) setIncoming((s) => ({ ...s, host: guessHost(value, "imap") }));
-    if (!outgoing.edited) setOutgoing((s) => ({ ...s, host: guessHost(value, "smtp") }));
+    // Only the IMAP tab's servers follow the address; Bridge's are on this computer whatever the address is.
+    const follow = (s: Server, protocol: "imap" | "smtp") => (s.edited ? s : { ...s, host: guessHost(value, protocol) });
+    setMail((s) => ({ incoming: follow(s.incoming, "imap"), outgoing: follow(s.outgoing, "smtp") }));
   }
 
   async function submit(e: React.FormEvent) {
@@ -119,7 +163,7 @@ export function AddAccount() {
     const user = address.trim();
     if (!user.includes("@")) return setError(t("account.errAddress"));
     if (kind === "google" && !oauth && !password.trim()) return setError(t("account.errAppPassword"));
-    if (kind !== "google") {
+    if (!guided) {
       if (!password) return setError(t("account.errPassword"));
       if (!incoming.host.trim()) return setError(t("account.errIncoming"));
       if (!validPort(incoming) || (outgoing.host.trim() && !validPort(outgoing))) return setError(t("account.errPort"));
@@ -128,7 +172,7 @@ export function AddAccount() {
     setBusy(true);
     try {
       if (oauth) {
-        await backend.googleSignIn(user, name.trim());
+        await backend.oauthSignIn(kind === "microsoft" ? "microsoft" : "google", user, name.trim());
       } else if (kind === "google") {
         // Google shows app passwords in groups of four with spaces; the servers want them without.
         const gmail = (host: string, port: number): ServerSettings => ({ host, port, security: "tls", username: user });
@@ -158,7 +202,10 @@ export function AddAccount() {
     }
   }
 
-  const insecure = kind !== "google" && (incoming.security === "none" || (outgoing.host.trim() !== "" && outgoing.security === "none"));
+  const unencrypted = guided ? [] : [incoming, ...(outgoing.host.trim() ? [outgoing] : [])].filter((s) => s.security === "none");
+  // Unencrypted is refused for anything but this computer; there, nothing crosses a network.
+  const insecure = unencrypted.some((s) => !isOnThisComputer(s.host));
+  const local = unencrypted.length > 0 && !insecure;
   return (
     <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/30 p-4" onMouseDown={(e) => e.target === e.currentTarget && close()}>
       <form
@@ -182,6 +229,12 @@ export function AddAccount() {
           <Chip on={kind === "google"} onClick={() => changeKind("google")}>
             Google
           </Chip>
+          <Chip on={kind === "microsoft"} onClick={() => changeKind("microsoft")}>
+            Outlook
+          </Chip>
+          <Chip on={kind === "proton"} onClick={() => changeKind("proton")}>
+            Proton Mail
+          </Chip>
           <Chip on={kind === "imap"} onClick={() => changeKind("imap")}>
             IMAP
           </Chip>
@@ -192,15 +245,15 @@ export function AddAccount() {
         </label>
         <input id="aa-address" type="email" autoFocus autoComplete="off" value={address} placeholder="name@company.com" className={fieldBox} onChange={(e) => changeAddress(e.target.value)} />
 
-        <div className={`mt-3 grid gap-3 ${kind === "google" ? "" : "grid-cols-2"}`}>
-          {/* Gmail's password field sits below its instructions instead. */}
+        <div className={`mt-3 grid gap-3 ${guided ? "" : "grid-cols-2"}`}>
+          {/* Gmail's password field sits below its instructions instead. Outlook has none. */}
           <div>
             <label className={fieldCaption} htmlFor="aa-name">
               {t("account.yourName")} <span className="text-ink3">{t("common.optional")}</span>
             </label>
             <input id="aa-name" value={name} onChange={(e) => setName(e.target.value)} className={fieldBox} autoComplete="off" />
           </div>
-          {kind !== "google" && (
+          {!guided && (
             <div>
               <label className={fieldCaption} htmlFor="aa-password">
                 {t("account.password")}
@@ -237,7 +290,22 @@ export function AddAccount() {
             </p>
           </>
         )}
-        {oauth && (
+        {kind === "microsoft" && (
+          <p className="mt-3 text-[13px] text-ink2">
+            Your browser opens so you can sign in with Microsoft. VN Mail never sees your password. For Outlook.com, Hotmail, Live and Microsoft 365 addresses.
+            {!hasMicrosoftClient && (
+              <>
+                {" "}
+                This copy of VN Mail needs a Microsoft client ID, entered first in{" "}
+                <button type="button" className="text-brand underline" onClick={() => setDialog("settings", "accounts")}>
+                  {t("common.settings")}
+                </button>
+                .
+              </>
+            )}
+          </p>
+        )}
+        {kind === "google" && oauth && (
           <p className="mt-3 text-[13px] text-ink2">
             {t("account.oauthIntro")}
             {hasGoogleClient ? "." : t("account.oauthEnteredFirst")}
@@ -252,11 +320,43 @@ export function AddAccount() {
             </button>
           </p>
         )}
-        {kind !== "google" && (
+        {kind === "imap" && isProtonAddress(address) && (
+          <p className="mt-2 text-xs text-ink2">
+            Proton Mail is reached through Proton Mail Bridge.{" "}
+            <button type="button" className="text-brand underline" onClick={() => changeKind("proton")}>
+              Set it up with Bridge
+            </button>
+          </p>
+        )}
+        {kind === "imap" && isMicrosoftAddress(address) && (
+          <p className="mt-2 text-xs text-ink2">
+            Microsoft accepts no password here, only its own sign-in.{" "}
+            <button type="button" className="text-brand underline" onClick={() => changeKind("microsoft")}>
+              Sign in with Microsoft
+            </button>
+          </p>
+        )}
+        {kind === "proton" && (
+          <div className="mt-3 rounded-[10px] bg-canvas px-3.5 py-3 text-[13px] text-ink2">
+            <div className="mb-1.5 text-ink">Proton Mail needs Proton Mail Bridge</div>
+            <ol className="list-decimal space-y-1 pl-5">
+              <li>
+                Install Bridge, start it and sign in to your Proton account.{" "}
+                <button type="button" className="text-brand underline" onClick={() => void backend.openLink("https://proton.me/mail/bridge")}>
+                  Get Proton Mail Bridge
+                </button>
+              </li>
+              <li>Copy the password Bridge shows for this address. Your Proton password does not work here.</li>
+              <li>The servers below are Bridge's defaults. If you changed the ports in Bridge, change them here too.</li>
+            </ol>
+          </div>
+        )}
+        {!guided && (
           <>
             <ServerRow id="aa-in" title={t("account.incomingServer")} protocol="imap" value={incoming} onChange={setIncoming} />
             <ServerRow id="aa-out" title={t("account.outgoingServer")} optional protocol="smtp" value={outgoing} onChange={setOutgoing} />
             {insecure && <p className="mt-2 text-xs text-danger">{t("account.insecureWarning")}</p>}
+            {local && <p className="mt-2 text-xs text-ink3">Not encrypted, but the connection stays on this computer.</p>}
             <p className="mt-3 text-xs text-ink3">
               {t("account.passwordStored")}
             </p>
@@ -272,7 +372,7 @@ export function AddAccount() {
         <div className="mt-4 flex justify-end gap-2">
           <Button onClick={close}>{t("common.cancel")}</Button>
           <Button variant="primary" type="submit">
-            {busy ? (oauth ? t("account.waitingBrowser") : t("account.checking")) : oauth ? t("account.signInGoogle") : t("accounts.add")}
+            {busy ? (oauth ? t("account.waitingBrowser") : t("account.checking")) : kind === "microsoft" ? "Sign in with Microsoft" : oauth ? t("account.signInGoogle") : t("accounts.add")}
           </Button>
         </div>
       </form>

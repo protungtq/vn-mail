@@ -1,10 +1,13 @@
+import { IconArrowLeft } from "@tabler/icons-react";
 import { useCallback, useEffect, useState } from "react";
 import { AddAccount } from "../features/AddAccount";
+import { EditAccount } from "../features/EditAccount";
 import { Settings } from "../features/Settings";
 import { FolderPane } from "../features/FolderPane";
 import { MessageList } from "../features/MessageList";
 import { Onboarding } from "../features/Onboarding";
 import { ReadingPane } from "../features/ReadingPane";
+import { messageInFocus, messageKey } from "../features/HtmlBody";
 import { SourceView } from "../features/SourceView";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { Button } from "../components/ui";
@@ -14,6 +17,20 @@ import { isMac, mod } from "../lib/keys";
 import { REPOSITORY } from "../lib/links";
 import { useLang, useT } from "../lib/useT";
 import { backend } from "../backend";
+
+/** Window widths, in CSS pixels, from which the folder pane and the reading pane get a place of their own. */
+const FOLDERS_FROM = 900;
+const TWO_PANES_FROM = 640;
+
+function useWindowWidth(): number {
+  const [width, setWidth] = useState(window.innerWidth);
+  useEffect(() => {
+    const onResize = () => setWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  return width;
+}
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
@@ -66,19 +83,25 @@ function onShortcut(e: KeyboardEvent) {
   if (s.dialog || s.welcome || s.whatsNew) return;
   const key = e.key.toLowerCase();
   if (mod(e) && key === "n") return e.preventDefault(), s.compose();
+  // F9 as in Outlook, F5 as in most other apps. Neither types anything, so they also work while writing.
+  if ((e.key === "F9" || e.key === "F5") && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) return e.preventDefault(), s.syncNow();
   if (typing(e.target) || s.draft) return;
+  if (mod(e) && messageKey(key)) return e.preventDefault();
   if (mod(e) && key === "a") return e.preventDefault(), s.selectAll();
   const open = s.detail;
   const ids = s.targets();
-  if (mod(e) && e.shiftKey && key === "r") return e.preventDefault(), s.reply("reply-all");
-  if (mod(e) && key === "r") return e.preventDefault(), s.reply("reply");
-  if (mod(e) && key === "f") return e.preventDefault(), s.reply("forward");
+  if (mod(e) && e.shiftKey && key === "r") return e.preventDefault(), s.openReply(true);
+  // Reply opens the box above the open message.
+  if (mod(e) && key === "r") return e.preventDefault(), s.openReply();
+  if (mod(e) && key === "f") return e.preventDefault(), s.forward();
   if (mod(e) && key === "z") return e.preventDefault(), s.toast?.action?.run();
   if (mod(e) && ((key === "q" && !isMac) || key === "u")) return e.preventDefault(), ids.forEach((id) => void s.setFlags(id, { unread: key === "u" }));
   if (e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.key === "Delete" && ids.length) return e.preventDefault(), void s.deleteMessages(ids);
   if (e.key === "Backspace" && ids.length) return e.preventDefault(), void s.moveMessages(ids, { role: "archive" });
   if (e.key === "Insert" && open) return e.preventDefault(), void s.setFlags(open.id, { flagged: !open.flagged });
+  // After a click into the message, the arrow keys scroll it.
+  if (messageInFocus()) return;
   if (e.key === "ArrowDown") return e.preventDefault(), s.step(1);
   if (e.key === "ArrowUp") return e.preventDefault(), s.step(-1);
 }
@@ -176,6 +199,7 @@ export function App() {
   const t = useT();
   const lang = useLang();
   const dialog = useStore((s) => s.dialog);
+  const editingAccount = useStore((s) => s.editingAccount);
   const init = useStore((s) => s.init);
   const messageId = useStore((s) => s.messageId);
   const folderId = useStore((s) => s.folderId);
@@ -224,23 +248,66 @@ export function App() {
 
   const [folderWidth, setFolderWidth] = useState(220);
   const [listWidth, setListWidth] = useState(340);
+  // A narrow window (half a laptop screen, say) cannot hold three panes: first the folder
+  // pane gives way to a drawer, then the list and the message take turns.
+  const windowWidth = useWindowWidth();
+  const drawer = windowWidth < FOLDERS_FROM;
+  const onePane = windowWidth < TWO_PANES_FROM;
+  const reading = useStore((s) => s.messageId !== null || s.draft !== null);
+  const closeMessage = useStore((s) => s.closeMessage);
+  const [foldersOpen, setFoldersOpen] = useState(false);
+  // The drawer is put away by what is chosen in it (see onChoose below), and when the window grows.
+  useEffect(() => setFoldersOpen(false), [drawer]);
+  useEffect(() => {
+    if (!foldersOpen) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setFoldersOpen(false);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [foldersOpen]);
+  // The reading pane keeps at least 360 px beside the list.
+  const listMax = drawer ? Math.max(260, Math.min(560, windowWidth - 360)) : 560;
+  const showFolders = drawer ? () => setFoldersOpen(true) : undefined;
   return (
     <div className="relative flex h-full flex-col">
-      <main className="flex min-h-0 flex-1 bg-card">
-        <FolderPane width={folderWidth} />
-        <Resizer value={folderWidth} min={160} max={360} onChange={setFolderWidth} label={t("a11y.resizeFolderPane")} />
+      <main className="relative flex min-h-0 flex-1 bg-card">
+        {!drawer && (
+          <>
+            <FolderPane width={folderWidth} />
+            <Resizer value={folderWidth} min={160} max={360} onChange={setFolderWidth} label={t("a11y.resizeFolderPane")} />
+          </>
+        )}
+        {drawer && foldersOpen && (
+          <div className="absolute inset-0 z-10 flex bg-black/30" onMouseDown={(e) => e.target === e.currentTarget && setFoldersOpen(false)}>
+            <div className="flex shadow-xl">
+              <FolderPane width={Math.min(folderWidth, windowWidth - 56)} onChoose={() => setFoldersOpen(false)} />
+            </div>
+          </div>
+        )}
+        {/* Both panes stay mounted at every width, so resizing the window keeps a mail being
+            written and the place in the list. With one pane, the other is only hidden. */}
         <ErrorBoundary what={t("errorBoundary.messageList")} resetKey={folderId}>
-          <MessageList width={listWidth} />
+          <MessageList width={onePane ? windowWidth : Math.min(listWidth, listMax)} covered={onePane && reading} onShowFolders={showFolders} />
         </ErrorBoundary>
-        <Resizer value={listWidth} min={260} max={560} onChange={setListWidth} label={t("a11y.resizeMessageList")} />
-        <ErrorBoundary what={t("errorBoundary.message")} resetKey={messageId}>
-          <ReadingPane />
-        </ErrorBoundary>
+        {!onePane && <Resizer value={Math.min(listWidth, listMax)} min={260} max={listMax} onChange={setListWidth} label={t("a11y.resizeMessageList")} />}
+        <div className={onePane && !reading ? "hidden" : "flex min-w-0 flex-1 flex-col"}>
+          {onePane && (
+            <div className="flex-none border-b border-edge px-2 py-1.5">
+              <button type="button" onClick={closeMessage} className="inline-flex h-8 items-center gap-1.5 rounded-lg pr-3 pl-2 text-ink2 hover:bg-hover">
+                <IconArrowLeft size={18} stroke={1.6} />
+                Back
+              </button>
+            </div>
+          )}
+          <ErrorBoundary what={t("errorBoundary.message")} resetKey={messageId}>
+            <ReadingPane />
+          </ErrorBoundary>
+        </div>
       </main>
       {welcome && <Onboarding />}
       {!welcome && !dialog && <WhatsNewDialog />}
       {dialog === "add-account" && <AddAccount />}
       {dialog === "settings" && <Settings />}
+      {editingAccount && <EditAccount account={editingAccount} />}
       {sourceOf !== null && <SourceView key={sourceOf} id={sourceOf} />}
       <ToastBar />
     </div>

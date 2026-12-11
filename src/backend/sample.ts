@@ -1,5 +1,5 @@
 import { searchMessages } from "../lib/search";
-import type { Account, Flags, Folder, FolderRole, LocalDraft, MessageDetail, Rule, SavedSignature, SignatureDefaults } from "../types";
+import type {Account, Flags, Folder, FolderRole, LocalDraft, MessageDetail, Rule, SavedSignature, SignatureDefaults} from "../types";
 import type { Backend } from "./index";
 
 /**
@@ -253,9 +253,9 @@ function moveTo(id: number, target: number): number[] {
 }
 
 let signatures: SavedSignature[] = [
-  { id: 1, name: "Work", html: "<p>Kind regards,<br><strong>Katy Reid</strong><br>Operations lead · Contoso<br>+31 20 555 0142 · contoso.example</p>", layout: "text", image: "" },
-  { id: 2, name: "Personal", html: "<p>Cheers,<br>Katy</p>", layout: "text", image: "" },
-  { id: 3, name: "Short reply", html: "<p>Katy</p>", layout: "text", image: "" },
+  { id: 1, name: "Work", html: "<p>Kind regards,<br><strong>Katy Reid</strong><br>Operations lead · Contoso<br>+31 20 555 0142 · contoso.example</p>", layout: "text", image: "", rawHtml: false },
+  { id: 2, name: "Personal", html: "<p>Cheers,<br>Katy</p>", layout: "text", image: "", rawHtml: false },
+  { id: 3, name: "Short reply", html: "<p>Katy</p>", layout: "text", image: "", rawHtml: false },
 ];
 let defaults: SignatureDefaults[] = [
   { accountId: 1, newId: 2, replyId: 3 },
@@ -275,9 +275,15 @@ export const sampleBackend: Backend = {
   addAccount: async () => {
     throw desktopOnly("Adding accounts");
   },
-  googleSignIn: async () => {
-    throw desktopOnly("Google sign-in");
+  updateAccount: async () => {
+    throw desktopOnly("Editing accounts");
   },
+  // The preview has no sync, so there is nothing to retry.
+  retryAccount: async () => {},
+  oauthSignIn: async () => {
+    throw desktopOnly("Browser sign-in");
+  },
+  signInProviders: async () => [],
   reorderAccounts: async (ids) => {
     accounts.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
   },
@@ -316,7 +322,6 @@ export const sampleBackend: Backend = {
     if (!m) throw new Error("This message no longer exists.");
     return named(m);
   },
-  translateText: async (text) => ({ text, provider: "sample" }),
   threadMessages: async (id) => {
     const m = find(id);
     if (!m) return [];
@@ -520,6 +525,7 @@ export const sampleBackend: Backend = {
   setSetting: async (key, value) => {
     settings.set(key, value);
   },
+
 
   openLink: async (url) => {
     window.open(url, "_blank", "noopener");

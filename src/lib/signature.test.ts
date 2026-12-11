@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { hasPicture, signatureHtml } from "./signature";
+import { hasPicture, signatureHtml, signatureShows } from "./signature";
 import type { SavedSignature } from "../types";
 
 const sig = (over: Partial<SavedSignature> = {}): SavedSignature => ({
@@ -9,6 +9,7 @@ const sig = (over: Partial<SavedSignature> = {}): SavedSignature => ({
   html: "<p>Test</p>",
   layout: "above",
   image: "data:image/png;base64,AAAA",
+  rawHtml: false,
   ...over,
 });
 
@@ -60,5 +61,18 @@ describe("signatureHtml", () => {
   it("uses the given src (cid: inside a sent message)", () => {
     const html = signatureHtml(sig({ layout: "above" }), "cid:signature-image");
     expect(html).toContain('src="cid:signature-image"');
+  });
+});
+
+describe("signatureShows", () => {
+  it("is false for a signature with nothing in it", () => {
+    expect(signatureShows(sig({ html: "", image: "" }))).toBe(false);
+    expect(signatureShows(sig({ html: "<p></p>", image: "" }))).toBe(false);
+    expect(signatureShows(sig({ html: "<p>&nbsp; <br></p>", image: "" }))).toBe(false);
+    expect(signatureShows(sig({ html: '<p class="x" title="words in a tag"> </p>', image: "" }))).toBe(false);
+  });
+  it("is true for text or a picture", () => {
+    expect(signatureShows(sig({ html: "<p>Katy</p>", image: "" }))).toBe(true);
+    expect(signatureShows(sig({ html: "", layout: "left" }))).toBe(true);
   });
 });

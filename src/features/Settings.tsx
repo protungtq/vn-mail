@@ -1,9 +1,9 @@
-import { IconBell, IconCloudDownload, IconCoffee, IconFilter, IconHeart, IconInfoCircle, IconPalette, IconShieldLock, IconSignature, IconTrash, IconUserCircle, IconX } from "@tabler/icons-react";
+import { IconAlertCircle, IconBell, IconCloudDownload, IconCode, IconCoffee, IconFilter, IconHeart, IconInfoCircle, IconMail, IconPalette, IconPencil, IconPower, IconShieldLock, IconSignature, IconTrash, IconUserCircle, IconX } from "@tabler/icons-react";
 import { useEffect, useRef, useState } from "react";
 import logo from "../../src-tauri/icons/128x128.png";
 import { backend, errorText } from "../backend";
 import type { AppInfo } from "../backend";
-import { RichText } from "../components/RichText";
+import { RichText, editorHtml } from "../components/RichText";
 import { Button, Chip, IconButton, categories, fieldBox, fieldCaption } from "../components/ui";
 import { fontChoice, textSizeOptions } from "../lib/font";
 import { DONATE, REPOSITORY, WEBSITE } from "../lib/links";
@@ -15,16 +15,18 @@ import type { Rule, SavedSignature } from "../types";
 import { statusText } from "./FolderPane";
 import { imageSenders } from "./HtmlBody";
 
-const pages: [SettingsPage, typeof IconBell][] = [
-  ["accounts", IconUserCircle],
-  ["signatures", IconSignature],
-  ["sync", IconCloudDownload],
-  ["appearance", IconPalette],
-  ["privacy", IconShieldLock],
-  ["rules", IconFilter],
-  ["notifications", IconBell],
-  ["about", IconInfoCircle],
-  ["sponsor", IconHeart],
+const pages: [SettingsPage, string, typeof IconBell][] = [
+  ["accounts", "Accounts", IconUserCircle],
+  ["signatures", "Signatures", IconSignature],
+  ["mail", "Mail", IconMail],
+  ["sync", "Sync and storage", IconCloudDownload],
+  ["appearance", "Appearance", IconPalette],
+  ["privacy", "Privacy", IconShieldLock],
+  ["rules", "Rules", IconFilter],
+  ["notifications", "Notifications", IconBell],
+  ["startup", "Startup and tray", IconPower],
+  ["about", "About", IconInfoCircle],
+  ["sponsor", "Sponsor", IconHeart],
 ];
 
 function Problem({ text }: { text: string }) {
@@ -56,12 +58,14 @@ function Accounts() {
   const accounts = useStore((s) => s.accounts);
   const progress = useStore((s) => s.progress);
   const settings = useStore((s) => s.settings);
-  const { setSetting, setDialog, refresh } = useStore.getState();
+  const { setSetting, setDialog, editAccount, refresh, retryAccount } = useStore.getState();
   const [confirm, setConfirm] = useState<number | null>(null);
   const [error, setError] = useState("");
 
   // A large mailbox takes a while to delete: say so instead of looking stuck.
   const [removing, setRemoving] = useState<number | null>(null);
+
+  const failing = (id: number) => progress[id]?.phase === "error";
 
   async function remove(id: number) {
     setError("");
@@ -147,9 +151,13 @@ function Accounts() {
           )}
           <div className={`min-w-0 flex-1 ${accounts.length > 1 ? "" : "pl-1.5"}`}>
             <div className="selectable truncate">{a.address}</div>
-            <div className="truncate text-xs text-ink2">
-              {a.kind === "gmail" ? "Google" : "IMAP"}
-              {progress[a.id] && ` · ${statusText(progress[a.id])}`}
+            {/* A failing account says what to fix, so its line wraps instead of being cut off. */}
+            <div className={`flex gap-1 text-xs ${failing(a.id) ? "items-start text-danger" : "items-center text-ink2"}`}>
+              {failing(a.id) && <IconAlertCircle size={12} className="mt-0.5 flex-none" aria-hidden="true" />}
+              <span className={`min-w-0 ${failing(a.id) ? "" : "truncate"}`} title={progress[a.id] ? statusText(progress[a.id]) : undefined}>
+                {a.kind === "gmail" ? "Google" : a.kind === "outlook" ? "Outlook" : "IMAP"}
+                {progress[a.id] && ` · ${statusText(progress[a.id])}`}
+              </span>
             </div>
             <div className="truncate text-xs text-ink2" title={t("settings.authServerTitle")}>
               {a.authServer ? t("settings.senderChecksBy", { server: a.authServer }) : t("settings.senderChecksLearning")}
@@ -170,9 +178,19 @@ function Accounts() {
               </Button>
             </>
           ) : (
-            <IconButton label={t("settings.removeAccount", { address: a.address })} onClick={() => setConfirm(a.id)}>
-              <IconTrash size={18} />
-            </IconButton>
+            <>
+              {failing(a.id) && (
+                <Button className="h-8 flex-none" onClick={() => void retryAccount(a.id)}>
+                  Check now
+                </Button>
+              )}
+              <IconButton label={`Change ${a.address}`} onClick={() => editAccount(a)}>
+                <IconPencil size={18} />
+              </IconButton>
+              <IconButton label={t("settings.removeAccount", { address: a.address })} onClick={() => setConfirm(a.id)}>
+                <IconTrash size={18} />
+              </IconButton>
+            </>
           )}
         </div>
       ))}
@@ -182,24 +200,44 @@ function Accounts() {
       </Button>
       <p className="mt-2 text-xs text-ink3">
         {accounts.length > 1 && `${t("settings.dragNote")} `}
-        {t("settings.removeNote")}
+        {t("settings.removeNote")} The pencil beside an account changes its name, password and servers.
       </p>
       <Problem text={error} />
 
-      <h3 className="mt-6 mb-1 font-semibold">{t("settings.googleSignIn")}</h3>
-      <p className="mb-2 text-[13px] text-ink2">
-        {t("settings.googleClientNote")}
-      </p>
-      <label className={fieldCaption} htmlFor="g-id">
-        {t("settings.clientId")}
-      </label>
-      <input id="g-id" className={fieldBox} value={settings.google_client_id ?? ""} placeholder="1234567890-abc.apps.googleusercontent.com" autoComplete="off" onChange={(e) => void setSetting("google_client_id", e.target.value)} />
-      <label className={`${fieldCaption} mt-3`} htmlFor="g-secret">
-        {t("settings.clientSecret")}
-      </label>
-      <input id="g-secret" type="password" className={fieldBox} value={settings.google_client_secret ?? ""} autoComplete="off" onChange={(e) => void setSetting("google_client_secret", e.target.value)} />
+      <details className="mt-6">
+        <summary className="cursor-pointer">For advanced users: your own sign-in clients</summary>
+        <p className="mt-1 text-[13px] text-ink2">Client IDs for signing in to Gmail and Outlook in the browser. Most people never need these.</p>
+        <h3 className="mt-4 mb-1 font-semibold">{t("settings.googleSignIn")}</h3>
+        <p className="mb-2 text-[13px] text-ink2">
+          {t("settings.googleClientNote")}
+        </p>
+        <label className={fieldCaption} htmlFor="g-id">
+          {t("settings.clientId")}
+        </label>
+        <input id="g-id" className={fieldBox} value={settings.google_client_id ?? ""} placeholder="1234567890-abc.apps.googleusercontent.com" autoComplete="off" onChange={(e) => void setSetting("google_client_id", e.target.value)} />
+        <label className={`${fieldCaption} mt-3`} htmlFor="g-secret">
+          {t("settings.clientSecret")}
+        </label>
+        <input id="g-secret" type="password" className={fieldBox} value={settings.google_client_secret ?? ""} autoComplete="off" onChange={(e) => void setSetting("google_client_secret", e.target.value)} />
+
+        <h3 className="mt-6 mb-1 font-semibold">Microsoft sign-in</h3>
+        <p className="mb-2 text-[13px] text-ink2">
+          VN Mail's own packages sign in to Outlook without this. To use your own app registration from Microsoft Entra instead, or in a copy you built yourself, paste its application (client) ID here.
+        </p>
+        <label className={fieldCaption} htmlFor="ms-id">
+          {t("settings.clientId")}
+        </label>
+        <input id="ms-id" className={fieldBox} value={settings.microsoft_client_id ?? ""} placeholder="00000000-0000-0000-0000-000000000000" autoComplete="off" onChange={(e) => void setSetting("microsoft_client_id", e.target.value)} />
+      </details>
     </>
   );
+}
+
+/** HTML without the differences that saving and the editor add themselves, for comparing. */
+function shape(html: string): string {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  for (const a of doc.querySelectorAll("a")) for (const name of ["rel", "target", "class"]) a.removeAttribute(name);
+  return doc.body.innerHTML;
 }
 
 function Signatures() {
@@ -270,11 +308,24 @@ function Signatures() {
     });
   };
 
+  /** Switch between the editor and the signature's HTML source. */
+  const setRawHtml = (rawHtml: boolean) => {
+    const now = latest.current;
+    if (!now) return;
+    if (rawHtml) return change({ rawHtml });
+    // The editor holds simple formatting only; say so before anything else is dropped.
+    const kept = editorHtml(now.html);
+    if (shape(kept) !== shape(now.html) && !window.confirm("The editor keeps only simple formatting: bold, italic, lists and links. Everything else in your HTML, such as tables, colours and pictures, will be removed.")) return;
+    change({ rawHtml, html: kept });
+  };
+  /** The HTML as saved: what will be sent, after scripts and the like were removed. */
+  const storedHtml = signatures.find((s) => s.id === editing?.id)?.html ?? "";
+
   /** A new signature exists from the start, so every later change is simply saved. */
   const add = () => {
     flush();
     void run(async () => {
-      const fresh: SavedSignature = { id: 0, name: t("signatures.new"), html: "", layout: "text", image: "" };
+      const fresh: SavedSignature = { id: 0, name: t("signatures.new"), html: "", layout: "text", image: "", rawHtml: false };
       const id = await backend.saveSignature(fresh);
       await loadPreferences();
       latest.current = { ...fresh, id };
@@ -311,10 +362,32 @@ function Signatures() {
             {t("common.name")}
           </label>
           <input id="sig-name" className={fieldBox} value={editing.name} placeholder={t("signatures.namePlaceholder")} onChange={(e) => change({ name: e.target.value })} />
-          <div className={`${fieldCaption} mt-3`}>{t("signatures.signatureLabel")}</div>
-          <div className="rounded-[10px] border border-edge p-2">
-            <RichText key={editing.id} label={t("signatures.signatureLabel")} className="h-36" initial={editing.html} onChange={(html) => html !== latest.current?.html && change({ html })} />
+          <div className="mt-3 flex items-end justify-between">
+            <div className={fieldCaption}>{t("signatures.signatureLabel")}</div>
+            <Button variant="ghost" className={`mb-1 h-7 ${editing.rawHtml ? "text-brand" : "text-ink2"}`} aria-pressed={editing.rawHtml} onClick={() => setRawHtml(!editing.rawHtml)}>
+              <IconCode size={16} /> {editing.rawHtml ? "Back to the editor" : "Edit as HTML"}
+            </Button>
           </div>
+          {editing.rawHtml ? (
+            <>
+              <textarea
+                key={editing.id}
+                aria-label="Signature HTML"
+                className="selectable block h-44 w-full resize-y rounded-[10px] border border-edge bg-transparent p-2 font-mono text-[12.5px] leading-relaxed outline-none focus:border-brand"
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                placeholder={'<table>\n  <tr><td style="color:#555">Kind regards,<br><b>Your name</b></td></tr>\n</table>'}
+                value={editing.html}
+                onChange={(e) => change({ html: e.target.value })}
+              />
+              <p className="mt-1.5 text-xs text-ink3">Use inline styles, as mail programs expect. Scripts, forms and style sheets are removed when the signature is saved.</p>
+            </>
+          ) : (
+            <div className="rounded-[10px] border border-edge p-2">
+              <RichText key={editing.id} label={t("signatures.signatureLabel")} className="h-36" initial={editing.html} onChange={(html) => html !== latest.current?.html && change({ html })} />
+            </div>
+          )}
           <div className={`${fieldCaption} mt-3`}>{t("signatures.picture")}</div>
           <div className="flex flex-wrap items-center gap-2" role="radiogroup" aria-label={t("signatures.layoutLabel")}>
             {(
@@ -322,6 +395,7 @@ function Signatures() {
                 ["text", t("signatures.layoutText")],
                 ["left", t("signatures.layoutLeft")],
                 ["above", t("signatures.layoutAbove")],
+                ["below", "Below the text"],
               ] as const
             ).map(([layout, name]) => (
               <Chip key={layout} on={editing.layout === layout} onClick={() => change({ layout })}>
@@ -354,13 +428,15 @@ function Signatures() {
               </>
             )}
           </div>
-          {editing.layout !== "text" && (
+          {(editing.layout !== "text" || editing.rawHtml) && (
             <>
               <div className={`${fieldCaption} mt-3`}>{t("signatures.preview")}</div>
-              {editing.image ? (
-                <div className="rich selectable rounded-[10px] border border-dashed border-edge p-3" dangerouslySetInnerHTML={{ __html: signatureHtml(editing) }} />
-              ) : (
-                <p className="text-[13px] text-ink2">{t("signatures.pictureNote")}</p>
+              {/* Hand-written HTML is shown as saved, so the preview is what people receive. */}
+              {(editing.image || editing.rawHtml) && (
+                <div className="rich selectable overflow-x-auto rounded-[10px] border border-dashed border-edge p-3" dangerouslySetInnerHTML={{ __html: signatureHtml(editing.rawHtml ? { ...editing, html: storedHtml } : editing) }} />
+              )}
+              {editing.layout !== "text" && !editing.image && (
+                <p className={`text-[13px] text-ink2 ${editing.rawHtml ? "mt-2" : ""}`}>{t("signatures.pictureNote")}</p>
               )}
             </>
           )}
@@ -372,7 +448,8 @@ function Signatures() {
               {accounts.map((a) => {
                 const now = defaultsOf(a.id);
                 const use = { fresh: now.newId === editing.id, reply: now.replyId === editing.id };
-                // Another signature that this account keeps using where a box is not ticked.
+                // Another signature that this account keeps using where a box is not ticked,
+                // said with the kind of mail it goes on.
                 const other = [!use.fresh && now.newId !== editing.id && nameOf(now.newId), !use.reply && now.replyId !== editing.id && nameOf(now.replyId)].filter(Boolean);
                 return (
                   <div key={a.id} className="flex flex-wrap items-center gap-x-5 gap-y-1 px-3 py-2" role="group" aria-label={a.address}>
@@ -456,6 +533,36 @@ function Sync() {
         </div>
       ))}
       <Button onClick={() => void backend.syncNow()}>{t("sync.now")}</Button>
+    </>
+  );
+}
+
+/** How mail is handled, as opposed to how it looks (Appearance). */
+function Mail() {
+  const settings = useStore((s) => s.settings);
+  const setSetting = useStore((s) => s.setSetting);
+  return (
+    <>
+      <Options
+        label="Undo send"
+        value={settings.undo_seconds ?? "10"}
+        onChange={(v) => void setSetting("undo_seconds", v)}
+        options={[
+          ["0", "Off"],
+          ["5", "5 seconds"],
+          ["10", "10 seconds"],
+          ["30", "30 seconds"],
+        ]}
+      />
+      <Options
+        label="Focused inbox"
+        value={settings.focused_inbox === "off" ? "off" : "on"}
+        onChange={(v) => void setSetting("focused_inbox", v)}
+        options={[
+          ["on", "Split into Focused and Other"],
+          ["off", "One list"],
+        ]}
+      />
     </>
   );
 }
@@ -753,6 +860,17 @@ function Notifications() {
           ["off", t("common.off")],
         ]}
       />
+      <p className="text-[13px] text-ink2">Notifications appear only while VN Mail is running. Whether it keeps running in the tray is set under Startup and tray.</p>
+    </>
+  );
+}
+
+function Startup() {
+  const t = useT();
+  const settings = useStore((s) => s.settings);
+  const setSetting = useStore((s) => s.setSetting);
+  return (
+    <>
       <Options
         label={t("notifications.onClose")}
         value={settings.close_to_tray === "off" ? "off" : "on"}
@@ -1032,17 +1150,24 @@ function Sponsor() {
 const content: Record<SettingsPage, () => React.ReactNode> = {
   accounts: Accounts,
   signatures: Signatures,
+  mail: Mail,
   sync: Sync,
   appearance: Appearance,
   privacy: Privacy,
   rules: Rules,
   notifications: Notifications,
+  startup: Startup,
   about: About,
   sponsor: Sponsor,
 };
 
 export function Settings() {
   const t = useT();
+  // The dictionaries have no settings.page.mail / settings.page.startup yet: fall back to the English name there.
+  const pageName = (id: SettingsPage, fallback: string) => {
+    const v = t(`settings.page.${id}`);
+    return v === `settings.page.${id}` ? fallback : v;
+  };
   const page = useStore((s) => s.settingsPage);
   const setDialog = useStore((s) => s.setDialog);
   const close = () => setDialog(null);
@@ -1058,7 +1183,7 @@ export function Settings() {
       >
         <nav className="w-[210px] flex-none bg-canvas px-2 py-4" aria-label={t("settings.sections")}>
           <div className="px-2 pb-3 text-lg font-semibold">{t("common.settings")}</div>
-          {pages.map(([id, Icon]) => (
+          {pages.map(([id, name, Icon]) => (
             <button
               key={id}
               type="button"
@@ -1067,13 +1192,13 @@ export function Settings() {
               className={`flex w-full items-center gap-2 rounded-full px-3 py-1.5 text-left ${page === id ? "bg-sel" : "hover:bg-hover"}`}
             >
               <Icon size={18} className={id === "sponsor" ? "text-danger" : "text-ink2"} />
-              <span className={id === "sponsor" ? "text-danger" : undefined}>{t(`settings.page.${id}`)}</span>
+              <span className={id === "sponsor" ? "text-danger" : undefined}>{pageName(id, name)}</span>
             </button>
           ))}
         </nav>
         <div className="min-w-0 flex-1 overflow-y-auto px-6 py-4">
           <div className="mb-3 flex items-center">
-            <h2 className="text-base font-semibold">{t(`settings.page.${page}`)}</h2>
+            <h2 className="text-base font-semibold">{pageName(page, pages.find((p) => p[0] === page)?.[1] ?? "")}</h2>
             <IconButton label={t("settings.close")} className="ml-auto" onClick={close}>
               <IconX size={20} />
             </IconButton>

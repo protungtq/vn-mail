@@ -27,13 +27,37 @@ pub fn insert_account(conn: &Connection, address: &str, display_name: &str, kind
     Ok(conn.last_insert_rowid())
 }
 
+/// Replace an account's name and servers. Its address, mail, folders and place stay.
+pub fn update_account(conn: &Connection, account_id: i64, display_name: &str, kind: &str, settings: &AccountSettings) -> Result<()> {
+    conn.execute(
+        "UPDATE accounts SET display_name = ?2, kind = ?3, settings = ?4 WHERE id = ?1",
+        params![account_id, display_name, kind, serde_json::to_string(settings)?],
+    )?;
+    Ok(())
+}
+
 pub fn list_accounts(conn: &Connection) -> Result<Vec<Account>> {
     let mut stmt = conn.prepare(
-        "SELECT a.id, a.address, a.display_name, a.kind, (SELECT value FROM settings WHERE key = 'auth_server_' || a.id)
+        "SELECT a.id, a.address, a.display_name, a.kind, (SELECT value FROM settings WHERE key = 'auth_server_' || a.id), a.settings
            FROM accounts a ORDER BY a.position, a.id",
     )?;
     let rows = stmt.query_map([], |r| {
-        Ok(Account { id: r.get(0)?, address: r.get(1)?, display_name: r.get(2)?, kind: r.get(3)?, auth_server: r.get(4)? })
+        let settings = serde_json::from_str::<AccountSettings>(&r.get::<_, String>(5)?).unwrap_or_default();
+        // The table stores an Outlook account as "imap"; its settings say it is Outlook.
+        let kind = match settings.kind() {
+            "outlook" => "outlook".to_string(),
+            _ => r.get(3)?,
+        };
+        Ok(Account {
+            id: r.get(0)?,
+            address: r.get(1)?,
+            display_name: r.get(2)?,
+            kind,
+            auth_server: r.get(4)?,
+            oauth: settings.provider().is_some(),
+            imap: settings.imap.clone(),
+            smtp: settings.smtp.clone(),
+        })
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -319,8 +343,8 @@ pub fn save_body(conn: &mut Connection, id: i64, body: &Body) -> Result<()> {
     tx.execute("DELETE FROM attachments WHERE message_id = ?1", [id])?;
     for a in &body.attachments {
         tx.execute(
-            "INSERT INTO attachments (message_id, name, mime_type, size, content_id) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, a.name, a.mime_type, a.size, a.content_id],
+            "INSERT INTO attachments (message_id, name, mime_type, size) VALUES (?1, ?2, ?3, ?4)",
+            params![id, a.name, a.mime_type, a.size],
         )?;
     }
     tx.execute(
@@ -507,6 +531,10 @@ pub fn search(conn: &Connection, query: &str, filters: &SearchFilters, now: chro
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The messages that best match any of `words`, best match first, for answering a question
+/// from mail. `sender` narrows them to mail from a name or address that starts so, and
+/// `after`/`before` (Unix seconds) to a time. Deleted mail, junk and drafts are left out; a
+/// message filed in several folders is listed once.
 pub fn message_detail(conn: &Connection, id: i64) -> Result<MessageDetail> {
     let sql = format!("{SUMMARY} WHERE m.id = ?1 LIMIT 1");
     let summary = conn.query_row(&sql, [id], summary)?;
@@ -523,7 +551,7 @@ pub fn message_detail(conn: &Connection, id: i64) -> Result<MessageDetail> {
         .query_row("SELECT html, plain FROM bodies WHERE message_id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .unwrap_or((None, None));
-    let mut stmt = conn.prepare("SELECT name, mime_type, size FROM attachments WHERE message_id = ?1 AND content_id IS NULL ORDER BY id")?;
+    let mut stmt = conn.prepare("SELECT name, mime_type, size FROM attachments WHERE message_id = ?1 ORDER BY id")?;
     let attachments = stmt
         .query_map([id], |r| Ok(Attachment { name: r.get(0)?, mime_type: r.get(1)?, size: r.get(2)? }))?
         .collect::<rusqlite::Result<_>>()?;
@@ -648,18 +676,18 @@ pub fn list_outbox(conn: &Connection) -> Result<Vec<OutboxItem>> {
 // ---------- signatures ----------
 
 pub fn list_signatures(conn: &Connection) -> Result<Vec<Signature>> {
-    let mut stmt = conn.prepare("SELECT id, name, html, layout, image, image_width, image_height FROM signatures ORDER BY name COLLATE NOCASE")?;
-    let rows = stmt.query_map([], |r| Ok(Signature { id: r.get(0)?, name: r.get(1)?, html: r.get(2)?, layout: r.get(3)?, image: r.get(4)?, image_width: r.get(5)?, image_height: r.get(6)? }))?;
+    let mut stmt = conn.prepare("SELECT id, name, html, layout, image, raw_html, image_width, image_height FROM signatures ORDER BY name COLLATE NOCASE")?;
+    let rows = stmt.query_map([], |r| Ok(Signature { id: r.get(0)?, name: r.get(1)?, html: r.get(2)?, layout: r.get(3)?, image: r.get(4)?, raw_html: r.get(5)?, image_width: r.get(6)?, image_height: r.get(7)? }))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Create (id 0) or update a signature. Returns its id.
 pub fn save_signature(conn: &Connection, s: &Signature, plain: &str) -> Result<i64> {
     if s.id == 0 {
-        conn.execute("INSERT INTO signatures (name, html, plain, layout, image, image_width, image_height) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![s.name, s.html, plain, s.layout, s.image, s.image_width, s.image_height])?;
+        conn.execute("INSERT INTO signatures (name, html, plain, layout, image, raw_html, image_width, image_height) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![s.name, s.html, plain, s.layout, s.image, s.raw_html, s.image_width, s.image_height])?;
         Ok(conn.last_insert_rowid())
     } else {
-        conn.execute("UPDATE signatures SET name = ?2, html = ?3, plain = ?4, layout = ?5, image = ?6, image_width = ?7, image_height = ?8 WHERE id = ?1", params![s.id, s.name, s.html, plain, s.layout, s.image, s.image_width, s.image_height])?;
+        conn.execute("UPDATE signatures SET name = ?2, html = ?3, plain = ?4, layout = ?5, image = ?6, raw_html = ?7, image_width = ?8, image_height = ?9 WHERE id = ?1", params![s.id, s.name, s.html, plain, s.layout, s.image, s.raw_html, s.image_width, s.image_height])?;
         Ok(s.id)
     }
 }
@@ -701,12 +729,16 @@ pub fn remember_contact(conn: &Connection, name: &str, address: &str, weight: i6
     Ok(())
 }
 
+/// Contacts matching what was typed. Those whose address, name or a word of the name starts
+/// with it come first ("an" finds Anna before Hannah); within each group, the most used first.
 pub fn suggest_contacts(conn: &Connection, typed: &str, limit: u32) -> Result<Vec<Contact>> {
-    let like = format!("%{}%", typed.trim().replace(['%', '_'], ""));
+    let typed = typed.trim().replace(['%', '_'], "");
     let mut stmt = conn.prepare(
-        "SELECT name, address FROM contacts WHERE address LIKE ?1 OR name LIKE ?1 ORDER BY use_count DESC, last_used DESC LIMIT ?2",
+        "SELECT name, address FROM contacts WHERE address LIKE '%' || ?1 || '%' OR name LIKE '%' || ?1 || '%'
+         ORDER BY (address LIKE ?1 || '%' OR name LIKE ?1 || '%' OR name LIKE '% ' || ?1 || '%') DESC, use_count DESC, last_used DESC
+         LIMIT ?2",
     )?;
-    let rows = stmt.query_map(params![like, limit], |r| Ok(Contact { name: r.get(0)?, address: r.get(1)? }))?;
+    let rows = stmt.query_map(params![typed, limit], |r| Ok(Contact { name: r.get(0)?, address: r.get(1)? }))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -985,6 +1017,7 @@ pub fn delete_rule(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+
 /// Every message from the same sender in the same folder as `id` (for Sweep).
 pub fn same_sender_in_folder(conn: &Connection, id: i64) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare(
@@ -1014,6 +1047,22 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn contacts_starting_with_the_typed_text_come_first() {
+        let conn = crate::store::open_in_memory().unwrap();
+        // Hannah is written to most, but only contains "an".
+        remember_contact(&conn, "Hannah Weber", "hannah@uni.example", 50, 100).unwrap();
+        remember_contact(&conn, "Anna Schmidt", "a.schmidt@uni.example", 2, 100).unwrap();
+        remember_contact(&conn, "", "anton@work.example", 1, 100).unwrap();
+        remember_contact(&conn, "Jan Andersen", "jan@work.example", 1, 50).unwrap();
+        remember_contact(&conn, "Bob", "bob@work.example", 99, 100).unwrap();
+        let found: Vec<String> = suggest_contacts(&conn, "an", 8).unwrap().into_iter().map(|c| c.address).collect();
+        // Name start, address start, a later word of the name; then the rest by use; Bob does not match.
+        assert_eq!(found, ["a.schmidt@uni.example", "anton@work.example", "jan@work.example", "hannah@uni.example"]);
+        // Case does not matter.
+        assert_eq!(suggest_contacts(&conn, "ANTON", 8).unwrap()[0].address, "anton@work.example");
+    }
     #[test]
     fn a_handful_of_forged_checks_does_not_choose_the_trusted_server() {
         let conn = crate::store::open_in_memory().unwrap();
@@ -1056,6 +1105,46 @@ mod tests {
         assert!(!was_picked(&conn, "/home/ann/old.pdf").unwrap());
         assert!(was_picked(&conn, "/home/ann/in draft.pdf").unwrap());
         assert!(was_picked(&conn, "/home/ann/new.pdf").unwrap());
+    }
+
+    #[test]
+    fn an_outlook_account_fits_the_table_and_is_listed_as_outlook() {
+        use crate::model::Provider;
+        let conn = crate::store::open_in_memory().unwrap();
+        let outlook = AccountSettings { oauth: true, provider: Some(Provider::Microsoft), ..Default::default() };
+        let google = AccountSettings { oauth: true, ..Default::default() };
+        // The table accepts only the kinds it was made with.
+        assert!(insert_account(&conn, "x@example.test", "x", "outlook", &outlook).is_err());
+        insert_account(&conn, "katy@outlook.com", "Katy", outlook.stored_kind(), &outlook).unwrap();
+        insert_account(&conn, "katy@gmail.com", "Katy", google.stored_kind(), &google).unwrap();
+        insert_account(&conn, "katy@example.test", "Katy", AccountSettings::default().stored_kind(), &AccountSettings::default()).unwrap();
+        let kinds: Vec<String> = list_accounts(&conn).unwrap().into_iter().map(|a| a.kind).collect();
+        assert_eq!(kinds, ["outlook", "gmail", "imap"]);
+    }
+
+    #[test]
+    fn editing_an_account_keeps_its_mail_and_its_place() {
+        let mut conn = crate::store::open_in_memory().unwrap();
+        let first = insert_account(&conn, "ann@example.test", "Ann", "imap", &AccountSettings::default()).unwrap();
+        let second = insert_account(&conn, "bob@example.test", "Bob", "imap", &AccountSettings::default()).unwrap();
+        let folder = upsert_folder(&conn, first, "INBOX", "Inbox", "inbox").unwrap();
+        crate::sample_data::fill(&mut conn, first, folder, 5, 1_700_000_000).unwrap();
+        let settings: AccountSettings = serde_json::from_value(serde_json::json!({
+            "imap": { "host": "imap.example.test", "port": 143, "security": "starttls", "username": "ann@example.test" },
+            "smtp": { "host": "smtp.new.example", "port": 465, "security": "tls", "username": "ann@example.test" }
+        }))
+        .unwrap();
+        update_account(&conn, first, "Ann B", settings.stored_kind(), &settings).unwrap();
+
+        let accounts = list_accounts(&conn).unwrap();
+        assert_eq!(accounts.iter().map(|a| a.id).collect::<Vec<_>>(), [first, second], "the order stays");
+        let ann = &accounts[0];
+        assert_eq!((ann.address.as_str(), ann.display_name.as_str()), ("ann@example.test", "Ann B"));
+        assert_eq!(ann.imap.as_ref().map(|s| s.port), Some(143));
+        assert_eq!(ann.smtp.as_ref().map(|s| s.host.as_str()), Some("smtp.new.example"));
+        // Its mail is still there, under the same account.
+        let count: i64 = conn.query_row("SELECT count(*) FROM messages WHERE account_id = ?1", [first], |r| r.get(0)).unwrap();
+        assert_eq!(count, 5);
     }
 
     #[test]

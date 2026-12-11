@@ -147,7 +147,7 @@ pub async fn check(settings: &ServerSettings, secret: &Secret) -> Result<()> {
     match transport(settings, secret)?.test_connection().await {
         Ok(true) => Ok(()),
         Ok(false) => Err(Error(format!("The outgoing server {} did not respond.", settings.host))),
-        Err(e) => Err(Error(format!("The outgoing server did not accept the sign-in: {e}"))),
+        Err(e) => Err(settings.explain_certificate_error(format!("The outgoing server did not accept the sign-in: {e}"))),
     }
 }
 
@@ -158,7 +158,7 @@ pub async fn send(settings: &ServerSettings, secret: &Secret, mail_from: &str, r
     transport
         .send_raw(&envelope, raw)
         .await
-        .map_err(|e| Error(format!("The outgoing server did not accept the message: {e}")))?;
+        .map_err(|e| settings.explain_certificate_error(format!("The outgoing server did not accept the message: {e}")))?;
     Ok(())
 }
 
@@ -243,7 +243,7 @@ mod tests {
         d.inline = vec![FilePart { name: "signature-image".into(), mime_type: "image/png".into(), data: vec![0x89, b'P', b'N', b'G'] }];
         let body = parse::parse_body(&build(&d).unwrap().raw);
         assert!(body.html.unwrap().contains("src=\"data:image/png;base64,iVBORw==\""));
-        assert_eq!(body.attachments.iter().filter(|a| a.content_id.is_none()).count(), 1, "only notes.txt is a real attachment");
+        assert_eq!(body.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["notes.txt"], "only notes.txt is a real attachment");
     }
 
     #[test]

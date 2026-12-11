@@ -218,7 +218,7 @@ export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; it
   const left = Math.min(x, window.innerWidth - 230);
   const top = Math.min(y, window.innerHeight - items.length * 32 - 16);
   return (
-    <div className="fixed inset-0 z-30" onMouseDown={onClose} onContextMenu={(e) => (e.preventDefault(), onClose())}>
+    <div className="popup-layer fixed inset-0 z-30" onMouseDown={onClose} onContextMenu={(e) => (e.preventDefault(), onClose())}>
       <div role="menu" className={`fixed ${popup}`} style={{ left, top }} onMouseDown={(e) => e.stopPropagation()}>
         <MenuList items={items} close={onClose} />
       </div>

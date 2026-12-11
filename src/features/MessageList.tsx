@@ -1,4 +1,4 @@
-import { IconAlertTriangle, IconFlag, IconPaperclip, IconPin, IconSearch, IconTrash, IconX } from "@tabler/icons-react";
+import { IconAlertTriangle, IconFlag, IconMenu2, IconPaperclip, IconPin, IconSearch, IconTrash, IconX } from "@tabler/icons-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Avatar, CategoryDot, ContextMenu, IconButton, Marked } from "../components/ui";
 import { groupLabel, shortTime } from "../lib/dates";
@@ -10,6 +10,10 @@ import type { MessageSummary, StoredDraft } from "../types";
 import { messageMenu } from "./actions";
 import { SearchChips } from "./SearchChips";
 import { MOD, mod } from "../lib/keys";
+import { worthSearching } from "../lib/search";
+
+/** How long typing must pause before the search runs. */
+const TYPING_PAUSE_MS = 250;
 
 /** Drag-and-drop type for message ids dragged onto a folder. */
 export const DRAG_TYPE = "application/x-vnmail-messages";
@@ -37,6 +41,11 @@ function Row({ m, now, query, onMenu }: { m: MessageSummary; now: Date; query: s
   const open = useStore((s) => s.messageId === m.id);
   const ticked = useStore((s) => s.selected.includes(m.id));
   const { selectMessage, prefetch } = useStore.getState();
+  // Stepping with the arrow keys can open a message that is scrolled out of sight; bring it back into view.
+  const row = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (open) row.current?.scrollIntoView({ block: "nearest" });
+  }, [open]);
   // What can be told without opening the message: failed sender checks, or a name the address does not match.
   const warn = useStore((s) => s.settings.phishing_warnings !== "off");
   const server = useStore((s) => s.accounts.find((a) => a.id === m.accountId)?.authServer);
@@ -44,6 +53,7 @@ function Row({ m, now, query, onMenu }: { m: MessageSummary; now: Date; query: s
   const date = new Date(m.date * 1000);
   return (
     <div
+      ref={row}
       role="option"
       aria-selected={ticked}
       tabIndex={0}
@@ -99,18 +109,57 @@ function Row({ m, now, query, onMenu }: { m: MessageSummary; now: Date; query: s
   );
 }
 
-/** A draft kept on this computer. Clicking it opens the composer again. */
-function DraftRow({ d, now }: { d: StoredDraft; now: Date }) {
+/**
+ * A draft kept on this computer. Clicking it shows it in the composer; the row keeps the
+ * keyboard, so the keys work as for mail: Delete discards it and selects the next draft,
+ * the arrows move between drafts, and Enter on the open draft (or clicking into the text) edits it.
+ * `prev` and `next` are the neighbouring drafts in the list.
+ */
+function DraftRow({ d, now, prev, next }: { d: StoredDraft; now: Date; prev?: number; next?: number }) {
   const t = useT();
   const open = useStore((s) => s.draft?.id === d.id);
   const { openDraft, deleteDraft } = useStore.getState();
+  const row = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    row.current?.focus({ preventScroll: true });
+    row.current?.scrollIntoView({ block: "nearest" });
+  }, [open]);
+
+  /** Delete this draft, then select a neighbour, unless something else was opened meanwhile. */
+  async function remove() {
+    const neighbour = next ?? prev;
+    const { folderId, discardOpenDraft } = useStore.getState();
+    // The open draft is discarded by the composer, which knows about unsaved typing.
+    await (open && discardOpenDraft ? discardOpenDraft() : deleteDraft(d.id));
+    const s = useStore.getState();
+    if (neighbour !== undefined && !s.draft && s.messageId === null && s.folderId === folderId) s.openDraft(neighbour);
+  }
+
+  function onKeyDown(e: React.KeyboardEvent) {
+    if (e.key === "Enter") {
+      // On the open draft, put the cursor in the composer's text.
+      if (open) document.querySelector<HTMLElement>('[aria-label="New message"] .ProseMirror')?.focus();
+      else openDraft(d.id);
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const neighbour = e.key === "ArrowDown" ? next : prev;
+      if (neighbour !== undefined) openDraft(neighbour);
+    } else if (e.key === "Delete") {
+      void remove();
+    } else return;
+    // These keys are the list's: keep them from the window's mail shortcuts.
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
   return (
     <div
+      ref={row}
       role="option"
       aria-selected={open}
       tabIndex={0}
       onClick={() => openDraft(d.id)}
-      onKeyDown={(e) => e.key === "Enter" && openDraft(d.id)}
+      onKeyDown={onKeyDown}
       style={{ paddingTop: "var(--row-pad)", paddingBottom: "var(--row-pad)" }}
       className={`group relative flex cursor-default gap-3 border-b border-edge px-4 ${open ? "bg-sel shadow-[inset_3px_0_0_var(--brand)]" : "hover:bg-hover"}`}
     >
@@ -135,7 +184,11 @@ function DraftRow({ d, now }: { d: StoredDraft; now: Date }) {
   );
 }
 
-export function MessageList({ width }: { width: number }) {
+/**
+ * `covered`: the window shows one pane and a message is open. The list stays mounted
+ * behind it, so it keeps its scroll position and its shortcuts.
+ */
+export function MessageList({ width, covered = false, onShowFolders }: { width: number; covered?: boolean; onShowFolders?: () => void }) {
   const t = useT();
   const lang = useLang();
   const items = useStore((s) => s.items);
@@ -146,23 +199,53 @@ export function MessageList({ width }: { width: number }) {
   const folderId = useStore((s) => s.folderId);
   const folder = useMemo(() => currentFolder({ folders, folderId }), [folders, folderId]);
   const allDrafts = useStore((s) => s.drafts);
-  const typed = useStore((s) => s.query);
-  const query = typed.trim();
+  const committed = useStore((s) => s.query);
+  const query = committed.trim();
   const setQuery = useStore((s) => s.setQuery);
+  // What is typed stays in this box. The store, which every pane reads, hears of it after
+  // a pause in typing or on Enter, so a keystroke redraws the box and nothing else.
+  const [typed, setTyped] = useState(committed);
+  const sent = useRef(committed);
+  const pause = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const commit = (text: string) => {
+    clearTimeout(pause.current);
+    sent.current = text;
+    setQuery(text);
+  };
+  const type = (text: string) => {
+    setTyped(text);
+    if (!text.trim()) return commit("");
+    clearTimeout(pause.current);
+    pause.current = setTimeout(() => commit(worthSearching(text) ? text : ""), TYPING_PAUSE_MS);
+  };
+  // The search was changed elsewhere (choosing a folder clears it): show that.
+  useEffect(() => {
+    if (committed === sent.current) return;
+    clearTimeout(pause.current);
+    sent.current = committed;
+    setTyped(committed);
+  }, [committed]);
+  useEffect(() => () => clearTimeout(pause.current), []);
   const only = useStore((s) => s.only);
   const setOnly = useStore((s) => s.setOnly);
   const search = useRef<HTMLInputElement>(null);
-  // Ctrl+K (or Ctrl+E, as in Outlook) jumps to search.
+  // Ctrl+K (or Ctrl+E, as in Outlook) jumps to search, back from the open message if it covers the list.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (mod(e) && ["k", "e"].includes(e.key.toLowerCase())) {
+        // Not behind a dialog: the search field is out of reach there.
+        const s = useStore.getState();
+        if (s.dialog || s.welcome || s.whatsNew || s.sourceOf !== null) return;
         e.preventDefault();
-        search.current?.focus();
+        if (!covered) return search.current?.focus();
+        useStore.getState().closeMessage();
+        // A hidden field cannot take the focus: wait until the list is shown again.
+        requestAnimationFrame(() => search.current?.focus());
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [covered]);
   const searchServer = useStore((s) => s.searchServer);
   const [menu, setMenu] = useState<{ x: number; y: number; m: MessageSummary } | null>(null);
   // Refreshed whenever the list changes, so "Today" stays right overnight.
@@ -186,28 +269,40 @@ export function MessageList({ width }: { width: number }) {
   const drafts = useMemo(() => (!query && folder?.role === "drafts" ? allDrafts.filter((d) => d.accountId === folder.accountId) : []), [allDrafts, folder, query]);
   const empty = items.length === 0 && pinned.length === 0 && drafts.length === 0;
   return (
-    <section className="flex flex-none flex-col overflow-hidden bg-card" style={{ width }} aria-label={t("list.messages")}>
+    <section className={`flex flex-col overflow-hidden bg-card ${covered ? "invisible absolute inset-0" : "flex-none"}`} style={covered ? undefined : { width }} aria-label={t("list.messages")}>
       <div className="flex-none border-b border-edge px-4 pt-3.5 pb-3">
-        <label className={`flex h-9 items-center gap-2 rounded-lg px-3 ${typed ? "bg-card ring-1 ring-line" : "bg-canvas focus-within:bg-card focus-within:ring-1 focus-within:ring-line"}`}>
+        <div className="flex items-center gap-1.5">
+        {/* In a narrow window the folder pane is tucked away; this brings it back. */}
+        {onShowFolders && (
+          <IconButton label={t("folders.label")} className="-ml-1.5 flex-none" onClick={onShowFolders}>
+            <IconMenu2 size={19} />
+          </IconButton>
+        )}
+        <label className={`flex h-9 min-w-0 flex-1 items-center gap-2 rounded-lg px-3 ${typed ? "bg-card ring-1 ring-line" : "bg-canvas focus-within:bg-card focus-within:ring-1 focus-within:ring-line"}`}>
           <IconSearch size={16} className="flex-none text-ink3" />
           <input
             ref={search}
             value={typed}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+            onChange={(e) => type(e.target.value)}
+            onKeyDown={(e) => {
+              // Enter searches now, also for a single letter; Escape leaves the search.
+              if (e.key === "Enter") commit(typed);
+              if (e.key === "Escape") type("");
+            }}
             placeholder={t("search.placeholder")}
             title={t("search.hint")}
             aria-label={t("search.placeholder")}
             className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-ink3"
           />
           {typed ? (
-            <button type="button" aria-label={t("search.clear")} className="flex-none text-ink3 hover:text-ink" onClick={() => setQuery("")}>
+            <button type="button" aria-label={t("search.clear")} className="flex-none text-ink3 hover:text-ink" onClick={() => type("")}>
               <IconX size={16} />
             </button>
           ) : (
             <span className="flex-none text-[11px] text-ink3">{MOD} K</span>
           )}
         </label>
+        </div>
         {query ? (
           <>
             <SearchChips />
@@ -245,8 +340,8 @@ export function MessageList({ width }: { width: number }) {
         {drafts.length > 0 && (
           <div>
             <div className="border-b border-edge px-4 pt-3 pb-2 text-xs text-ink3">{t("drafts.writtenHere")}</div>
-            {drafts.map((d) => (
-              <DraftRow key={d.id} d={d} now={now} />
+            {drafts.map((d, i) => (
+              <DraftRow key={d.id} d={d} now={now} prev={drafts[i - 1]?.id} next={drafts[i + 1]?.id} />
             ))}
           </div>
         )}

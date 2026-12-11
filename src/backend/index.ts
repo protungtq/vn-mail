@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   Account,
+  AccountUpdate,
   Contact,
   Flags,
   Folder,
@@ -17,6 +18,7 @@ import type {
   SearchFilters,
   SendFailed,
   SignatureDefaults,
+  Provider,
 } from "../types";
 import { sampleBackend } from "./sample";
 
@@ -54,8 +56,14 @@ export interface Backend {
 
   listAccounts(): Promise<Account[]>;
   addAccount(account: NewAccount): Promise<Account>;
-  /** Opens the system browser for Google sign-in, then adds the account. */
-  googleSignIn(address: string, displayName: string): Promise<Account>;
+  /** Change an account's name, password, ports or outgoing server. Its address and mail stay. */
+  updateAccount(id: number, account: AccountUpdate): Promise<Account>;
+  /** Try one account again now, after a failed sync. */
+  retryAccount(id: number): Promise<void>;
+  /** Opens the system browser to sign in with Google or Microsoft, then adds the account. */
+  oauthSignIn(provider: Provider, address: string, displayName: string): Promise<Account>;
+  /** The providers whose browser sign-in works now: a client ID is built in or entered in Settings. */
+  signInProviders(): Promise<Provider[]>;
   removeAccount(id: number): Promise<void>;
   /** Put the accounts in this order, given as their ids. */
   reorderAccounts(ids: number[]): Promise<void>;
@@ -79,8 +87,6 @@ export interface Backend {
   searchServer(query: string, accountId: number | null): Promise<number>;
   /** Fetches the body from the server the first time. */
   getMessage(id: number): Promise<MessageDetail>;
-  /** Translates a message body into `target` ("en" or "vi") with Google, the only provider. */
-  translateText(text: string, target: string): Promise<{ text: string; provider: string; source?: string | null }>;
   /** Other messages of the same conversation, oldest first. */
   threadMessages(id: number): Promise<MessageSummary[]>;
 
@@ -152,6 +158,7 @@ export interface Backend {
   getSetting(key: string): Promise<string | null>;
   setSetting(key: string, value: string): Promise<void>;
 
+
   openLink(url: string): Promise<void>;
   /** Folders or messages of an account changed. */
   onChanged(listener: (accountId: number) => void): Unsubscribe;
@@ -175,7 +182,10 @@ const tauriBackend: Backend = {
 
   listAccounts: () => invoke("list_accounts"),
   addAccount: (account) => invoke("add_account", { account }),
-  googleSignIn: (address, displayName) => invoke("google_sign_in", { address, displayName }),
+  updateAccount: (id, account) => invoke("update_account", { id, account }),
+  retryAccount: (id) => invoke("retry_account", { id }),
+  oauthSignIn: (provider, address, displayName) => invoke("oauth_sign_in", { provider, address, displayName }),
+  signInProviders: () => invoke("sign_in_providers"),
   removeAccount: (id) => invoke("remove_account", { id }),
   reorderAccounts: (ids) => invoke("reorder_accounts", { ids }),
   syncNow: () => invoke("sync_now"),
@@ -191,7 +201,6 @@ const tauriBackend: Backend = {
   search: (query, filters) => invoke("search_messages", { query, filters }),
   searchServer: (query, accountId) => invoke("search_server", { query, accountId }),
   getMessage: (id) => invoke("get_message", { id }),
-  translateText: (text, target) => invoke("translate_text", { text, target }),
   threadMessages: (id) => invoke("thread_messages", { id }),
 
   setFlags: (id, flags) => invoke("set_flags", { id, unread: flags.unread ?? null, flagged: flags.flagged ?? null, pinned: flags.pinned ?? null }),
@@ -238,6 +247,7 @@ const tauriBackend: Backend = {
   markReady: () => invoke("mark_ready"),
   getSetting: (key) => invoke("get_setting", { key }),
   setSetting: (key, value) => invoke("set_setting", { key, value }),
+
 
   openLink: (url) => invoke("open_link", { url }),
   onChanged: (listener) => subscribe("mail-changed", listener),
